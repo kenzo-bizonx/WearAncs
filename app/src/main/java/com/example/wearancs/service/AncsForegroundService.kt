@@ -381,9 +381,7 @@ class AncsForegroundService : Service() {
         }
 
         override fun onAppDisplayNameResolved(appId: String, displayName: String) {
-            serviceScope.launch {
-                preferencesRepo.recordDiscoveredApp(appId, displayName)
-            }
+            // Không lọc app, hiển thị trực tiếp tất cả ứng dụng
         }
 
         override fun onNotificationReady(
@@ -391,21 +389,9 @@ class AncsForegroundService : Service() {
             appDisplayName: String,
             meta: NotificationMeta,
         ) {
-            serviceScope.launch {
-                preferencesRepo.recordDiscoveredApp(details.appId, appDisplayName)
-            }
-
             if (latestPrefs.relayPaused) {
                 AncsRuntimeState.incrementFiltered()
                 AncsRuntimeState.addLog("Tạm dừng, bỏ qua [$appDisplayName]")
-                return
-            }
-
-            val filterEntry = latestPrefs.appFilters.firstOrNull { it.appId == details.appId }
-            val isAppEnabled = filterEntry?.enabled ?: true
-            if (!isAppEnabled) {
-                AncsRuntimeState.incrementFiltered()
-                AncsRuntimeState.addLog("Đã lọc [$appDisplayName]")
                 return
             }
 
@@ -435,12 +421,7 @@ class AncsForegroundService : Service() {
 
         override fun getLastDeviceAddress(): String? = latestPrefs.lastDeviceAddress
 
-        override fun lookupCachedAppName(appId: String): String? {
-            return latestPrefs.appFilters
-                .firstOrNull { it.appId == appId }
-                ?.displayName
-                ?.takeIf { it.isNotBlank() && it != appId }
-        }
+        override fun lookupCachedAppName(appId: String): String? = null
     }
 
     companion object {

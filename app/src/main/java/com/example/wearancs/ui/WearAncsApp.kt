@@ -1,5 +1,7 @@
 package com.example.wearancs.ui
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -17,9 +19,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeDown
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BatteryStd
-import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.BluetoothConnected
 import androidx.compose.material.icons.rounded.BluetoothDisabled
 import androidx.compose.material.icons.rounded.BluetoothSearching
@@ -30,11 +32,13 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Vibration
 import androidx.compose.material.icons.rounded.Watch
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,6 +52,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalScrollCaptureInProgress
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -55,7 +61,6 @@ import androidx.compose.ui.unit.dp
 import androidx.wear.compose.foundation.AmbientMode
 import androidx.wear.compose.foundation.LocalAmbientModeManager
 import androidx.wear.compose.foundation.lazy.TransformingLazyColumn
-import androidx.wear.compose.foundation.lazy.items
 import androidx.wear.compose.foundation.lazy.rememberTransformingLazyColumnState
 import androidx.wear.compose.foundation.pager.HorizontalPager
 import androidx.wear.compose.foundation.pager.PagerDefaults
@@ -86,7 +91,6 @@ import androidx.wear.compose.material3.lazy.transformedHeight
 import androidx.wear.compose.ui.tooling.preview.WearPreviewDevices
 import com.example.wearancs.data.AncsPreferencesSnapshot
 import com.example.wearancs.data.AncsUiRuntimeState
-import com.example.wearancs.data.AppFilterEntry
 import com.example.wearancs.data.BleConnectionStatus
 import com.example.wearancs.parser.AmsMediaState
 import com.example.wearancs.parser.AmsParser
@@ -103,7 +107,8 @@ data class WearAncsUiState(
     val relayPaused: Boolean = false,
     val antiLostEnabled: Boolean = true,
     val antiLostDelaySeconds: Int = AncsPreferencesSnapshot.DEFAULT_ANTI_LOST_DELAY_SECONDS,
-    val appFilters: List<AppFilterEntry> = emptyList(),
+    val liquidGlassEnabled: Boolean = true,
+    val performanceStatus: AdaptivePerformanceStatus = AdaptivePerformanceStatus(),
     val ignoringBatteryOptimizations: Boolean = false,
     val hasPermissions: Boolean = false,
 )
@@ -113,11 +118,11 @@ fun WearAncsApp(
     uiState: WearAncsUiState,
     onStartOrReconnect: () -> Unit,
     onStopService: () -> Unit,
-    onToggleWatchBluetooth: () -> Unit,
     onToggleRelayPaused: (Boolean) -> Unit,
     onToggleAntiLost: (Boolean) -> Unit,
     onCycleAntiLostDelay: () -> Unit,
-    onToggleAppEnabled: (String, Boolean) -> Unit,
+    onToggleLiquidGlass: (Boolean) -> Unit,
+    onCyclePerformanceMode: () -> Unit,
     onMediaCommand: (Byte) -> Unit,
     onToggleHttpServer: () -> Unit,
     onOpenWatchFaceConfig: () -> Unit,
@@ -126,12 +131,19 @@ fun WearAncsApp(
 ) {
     val ambientMode = LocalAmbientModeManager.current?.currentAmbientMode
     val isAmbient = ambientMode is AmbientMode.Ambient
+    val glassStyle = LocalLiquidGlassStyle.current
 
     WearAncsTheme {
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black),
+                .then(
+                    if (isAmbient) {
+                        Modifier.background(Color.Black)
+                    } else {
+                        Modifier.background(glassStyle.backgroundBrush)
+                    },
+                ),
         ) {
             AppScaffold {
                 if (isAmbient) {
@@ -158,11 +170,11 @@ fun WearAncsApp(
                                         uiState = uiState,
                                         onStartOrReconnect = onStartOrReconnect,
                                         onStopService = onStopService,
-                                        onToggleWatchBluetooth = onToggleWatchBluetooth,
                                         onToggleRelayPaused = onToggleRelayPaused,
                                         onToggleAntiLost = onToggleAntiLost,
                                         onCycleAntiLostDelay = onCycleAntiLostDelay,
-                                        onToggleAppEnabled = onToggleAppEnabled,
+                                        onToggleLiquidGlass = onToggleLiquidGlass,
+                                        onCyclePerformanceMode = onCyclePerformanceMode,
                                         onOpenWatchFaceConfig = onOpenWatchFaceConfig,
                                         onRequestBatteryOptimization = onRequestBatteryOptimization,
                                     )
@@ -237,11 +249,11 @@ private fun MainControlScreen(
     uiState: WearAncsUiState,
     onStartOrReconnect: () -> Unit,
     onStopService: () -> Unit,
-    onToggleWatchBluetooth: () -> Unit,
     onToggleRelayPaused: (Boolean) -> Unit,
     onToggleAntiLost: (Boolean) -> Unit,
     onCycleAntiLostDelay: () -> Unit,
-    onToggleAppEnabled: (String, Boolean) -> Unit,
+    onToggleLiquidGlass: (Boolean) -> Unit,
+    onCyclePerformanceMode: () -> Unit,
     onOpenWatchFaceConfig: () -> Unit,
     onRequestBatteryOptimization: () -> Unit,
 ) {
@@ -345,7 +357,7 @@ private fun MainControlScreen(
                     transformation = SurfaceTransformation(transformationSpec),
                 ) {
                     Text(
-                        text = uiState.runtime.statusDetail,
+                        text = "${uiState.runtime.statusDetail} · Bấm kết nối/thử lại",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 2,
@@ -375,31 +387,41 @@ private fun MainControlScreen(
                 }
             }
 
-            item(key = "watch_bluetooth", contentType = "switch") {
-                val btOn = uiState.runtime.watchBluetoothEnabled
-                SwitchButton(
-                    checked = btOn,
-                    onCheckedChange = { onToggleWatchBluetooth() },
-                    label = { Text("Bluetooth", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    secondaryLabel = {
-                        Text(
-                            text = if (btOn) "Đang bật" else "Chạm để bật",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    },
-                    icon = {
-                        Icon(
-                            imageVector = if (btOn) Icons.Rounded.Bluetooth else Icons.Rounded.BluetoothDisabled,
-                            contentDescription = "Bluetooth đồng hồ",
-                        )
-                    },
+            item(key = "health_battery_card", contentType = "card") {
+                val watchBatt = uiState.runtime.watchBatteryPercent
+                val hr = uiState.runtime.watchHeartRate
+                val steps = uiState.runtime.watchStepCount
+                Card(
+                    onClick = {},
+                    enabled = false,
                     modifier = Modifier
                         .fillMaxWidth()
                         .transformedHeight(this, transformationSpec)
-                        .minimumVerticalContentPadding(ButtonDefaults.minimumVerticalListContentPadding),
+                        .minimumVerticalContentPadding(CardDefaults.minimumVerticalListContentPadding)
+                        .liquidGlassSurface(),
                     transformation = SurfaceTransformation(transformationSpec),
-                )
+                ) {
+                    Column {
+                        Text(
+                            text = "Báo pin đồng hồ & Sức khỏe (BLE)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Pin đồng hồ: ${watchBatt?.let { "$it%" } ?: "Sẵn sàng"} (BLE BAS 0x180F)",
+                            style = MaterialTheme.typography.bodyExtraSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        if (hr != null || steps > 0) {
+                            Text(
+                                text = "Sức khỏe: ${hr?.let { "$it BPM" } ?: "--"} · $steps bước",
+                                style = MaterialTheme.typography.bodyExtraSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
             }
 
             item(key = "relay_pause", contentType = "switch") {
@@ -415,7 +437,7 @@ private fun MainControlScreen(
                     },
                     secondaryLabel = {
                         Text(
-                            text = if (uiState.relayPaused) "Chạm tiếp tục" else "Từ iPhone",
+                            text = if (uiState.relayPaused) "Chạm tiếp tục" else "Tất cả app iPhone",
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -481,6 +503,78 @@ private fun MainControlScreen(
                     ) {
                         Text(
                             text = "Độ trễ: ${uiState.antiLostDelaySeconds} giây",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+
+            item(key = "glass_header", contentType = "header") {
+                ListHeader(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
+                        .minimumVerticalContentPadding(
+                            ListHeaderDefaults.minimumTopListContentPadding,
+                            ListHeaderDefaults.minimumBottomListContentPadding,
+                        ),
+                    transformation = SurfaceTransformation(transformationSpec),
+                ) {
+                    Text("Giao diện & Hiệu ứng", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+
+            item(key = "liquid_glass_toggle", contentType = "switch") {
+                SwitchButton(
+                    checked = uiState.liquidGlassEnabled,
+                    onCheckedChange = onToggleLiquidGlass,
+                    label = { Text("Kính lỏng", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    secondaryLabel = {
+                        Text(
+                            text = if (uiState.liquidGlassEnabled) {
+                                "Mức: ${uiState.performanceStatus.effectiveTier.label}"
+                            } else {
+                                "Tắt · Tối ưu pin"
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    icon = {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = "Hiệu ứng kính lỏng")
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .transformedHeight(this, transformationSpec)
+                        .minimumVerticalContentPadding(ButtonDefaults.minimumVerticalListContentPadding),
+                    transformation = SurfaceTransformation(transformationSpec),
+                )
+            }
+
+            if (uiState.liquidGlassEnabled) {
+                item(key = "perf_mode_cycle", contentType = "button") {
+                    Button(
+                        onClick = onCyclePerformanceMode,
+                        colors = ButtonDefaults.filledTonalButtonColors(),
+                        icon = {
+                            Icon(Icons.Rounded.Speed, contentDescription = "Mức hiệu ứng")
+                        },
+                        secondaryLabel = {
+                            Text(
+                                text = uiState.performanceStatus.reason,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .transformedHeight(this, transformationSpec)
+                            .minimumVerticalContentPadding(ButtonDefaults.minimumVerticalListContentPadding),
+                        transformation = SurfaceTransformation(transformationSpec),
+                    ) {
+                        Text(
+                            text = "Hiệu ứng: ${uiState.performanceStatus.mode.label}",
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -577,75 +671,6 @@ private fun MainControlScreen(
                 }
             }
 
-            item(key = "apps_header", contentType = "header") {
-                ListHeader(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .transformedHeight(this, transformationSpec)
-                        .minimumVerticalContentPadding(
-                            ListHeaderDefaults.minimumTopListContentPadding,
-                            ListHeaderDefaults.minimumBottomListContentPadding,
-                        ),
-                    transformation = SurfaceTransformation(transformationSpec),
-                ) {
-                    Text(
-                        text = "Ứng dụng (${uiState.appFilters.size})",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            if (uiState.appFilters.isEmpty()) {
-                item(key = "apps_empty", contentType = "card") {
-                    Card(
-                        onClick = onStartOrReconnect,
-                        enabled = false,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .transformedHeight(this, transformationSpec)
-                            .minimumVerticalContentPadding(CardDefaults.minimumVerticalListContentPadding),
-                        transformation = SurfaceTransformation(transformationSpec),
-                    ) {
-                        Text(
-                            text = "Chưa nhận ứng dụng nào. Khi iPhone có thông báo mới, app sẽ tự lưu ở đây.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                }
-            } else {
-                items(
-                    items = uiState.appFilters,
-                    key = { "app_${it.appId}" },
-                    contentType = { "app_switch" },
-                ) { entry ->
-                    SwitchButton(
-                        checked = entry.enabled,
-                        onCheckedChange = { checked -> onToggleAppEnabled(entry.appId, checked) },
-                        label = {
-                            Text(
-                                text = entry.displayName,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        secondaryLabel = {
-                            Text(
-                                text = entry.appId,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .transformedHeight(this, transformationSpec)
-                            .minimumVerticalContentPadding(ButtonDefaults.minimumVerticalListContentPadding),
-                        transformation = SurfaceTransformation(transformationSpec),
-                    )
-                }
-            }
-
             item(key = "log_header", contentType = "header") {
                 ListHeader(
                     modifier = Modifier
@@ -695,6 +720,14 @@ private fun MediaControlScreen(
         status = uiState.runtime.connectionStatus,
         antiLostActive = uiState.runtime.antiLostAlertActive,
     )
+    val haptics = LocalHapticFeedback.current
+
+    val targetVolume = (media.volume ?: 0.5f).coerceIn(0f, 1f)
+    val animatedVolume by animateFloatAsState(
+        targetValue = targetVolume,
+        animationSpec = tween(durationMillis = 180),
+        label = "VolumeSmoothAnimation",
+    )
 
     ScreenScaffold { contentPadding ->
         Column(
@@ -709,7 +742,7 @@ private fun MediaControlScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 modifier = Modifier
-                    .liquidGlassSurface(FlatUiDefaults.PillShape)
+                    .liquidGlassSurface(LiquidGlassDefaults.PillShape)
                     .padding(horizontal = 10.dp, vertical = 4.dp),
             ) {
                 Icon(
@@ -761,14 +794,20 @@ private fun MediaControlScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 FilledTonalIconButton(
-                    onClick = { onMediaCommand(AmsParser.CMD_PREVIOUS_TRACK) },
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onMediaCommand(AmsParser.CMD_PREVIOUS_TRACK)
+                    },
                     enabled = connected,
                 ) {
                     Icon(Icons.Rounded.SkipPrevious, contentDescription = "Bài trước")
                 }
 
                 FilledIconButton(
-                    onClick = { onMediaCommand(AmsParser.CMD_TOGGLE_PLAY_PAUSE) },
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onMediaCommand(AmsParser.CMD_TOGGLE_PLAY_PAUSE)
+                    },
                     enabled = connected,
                 ) {
                     Icon(
@@ -778,7 +817,10 @@ private fun MediaControlScreen(
                 }
 
                 FilledTonalIconButton(
-                    onClick = { onMediaCommand(AmsParser.CMD_NEXT_TRACK) },
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onMediaCommand(AmsParser.CMD_NEXT_TRACK)
+                    },
                     enabled = connected,
                 ) {
                     Icon(Icons.Rounded.SkipNext, contentDescription = "Bài tiếp")
@@ -790,10 +832,13 @@ private fun MediaControlScreen(
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.fillMaxWidth(0.9f),
+                modifier = Modifier.fillMaxWidth(0.92f),
             ) {
                 FilledTonalIconButton(
-                    onClick = { onMediaCommand(AmsParser.CMD_VOLUME_DOWN) },
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onMediaCommand(AmsParser.CMD_VOLUME_DOWN)
+                    },
                     enabled = connected,
                     modifier = Modifier.size(34.dp),
                 ) {
@@ -804,13 +849,30 @@ private fun MediaControlScreen(
                     )
                 }
 
-                LinearProgressIndicator(
-                    progress = { (media.volume ?: 0f).coerceIn(0f, 1f) },
+                Box(
                     modifier = Modifier.weight(1f),
-                )
+                    contentAlignment = Alignment.Center,
+                ) {
+                    LinearProgressIndicator(
+                        progress = { animatedVolume },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(14.dp)
+                            .clip(RoundedCornerShape(8.dp)),
+                    )
+                    Text(
+                        text = "${(animatedVolume * 100).toInt()}%",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        maxLines = 1,
+                    )
+                }
 
                 FilledTonalIconButton(
-                    onClick = { onMediaCommand(AmsParser.CMD_VOLUME_UP) },
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onMediaCommand(AmsParser.CMD_VOLUME_UP)
+                    },
                     enabled = connected,
                     modifier = Modifier.size(34.dp),
                 ) {
@@ -994,7 +1056,10 @@ private fun WallpaperServerScreen(
     }
 }
 
-private fun previewUiState(serverRunning: Boolean = false) = WearAncsUiState(
+private fun previewUiState(
+    serverRunning: Boolean = false,
+    liquidGlassEnabled: Boolean = true,
+) = WearAncsUiState(
     runtime = AncsUiRuntimeState(
         serviceRunning = true,
         watchBluetoothEnabled = true,
@@ -1032,71 +1097,77 @@ private fun previewUiState(serverRunning: Boolean = false) = WearAncsUiState(
     relayPaused = false,
     antiLostEnabled = true,
     antiLostDelaySeconds = 15,
+    liquidGlassEnabled = liquidGlassEnabled,
+    performanceStatus = AdaptivePerformanceStatus(
+        effectiveTier = if (liquidGlassEnabled) EffectiveGlassTier.FROSTED else EffectiveGlassTier.OFF,
+        reason = if (liquidGlassEnabled) "Auto -> Frosted (2.0 GB · 4 nhân)" else "Đã tắt thủ công (tiết kiệm pin)",
+    ),
     ignoringBatteryOptimizations = true,
     hasPermissions = true,
-    appFilters = listOf(
-        AppFilterEntry("vn.com.vng.zingalo", "Zalo", enabled = true),
-        AppFilterEntry("com.facebook.Messenger", "Messenger", enabled = true),
-        AppFilterEntry("com.meitu.mtxx", "Meitu", enabled = false),
-    ),
 )
 
 @WearPreviewDevices
 @Composable
 private fun WearAncsMainPreview() {
-    WearAncsApp(
-        uiState = previewUiState(),
-        onStartOrReconnect = {},
-        onStopService = {},
-        onToggleWatchBluetooth = {},
-        onToggleRelayPaused = {},
-        onToggleAntiLost = {},
-        onCycleAntiLostDelay = {},
-        onToggleAppEnabled = { _, _ -> },
-        onMediaCommand = {},
-        onToggleHttpServer = {},
-        onOpenWatchFaceConfig = {},
-        onRequestBatteryOptimization = {},
-        initialPage = 0,
-    )
+    CompositionLocalProvider(LocalLiquidGlassStyle provides LiquidGlassDefaults.FrostedStyle) {
+        WearAncsApp(
+            uiState = previewUiState(liquidGlassEnabled = true),
+            onStartOrReconnect = {},
+            onStopService = {},
+            onToggleRelayPaused = {},
+            onToggleAntiLost = {},
+            onCycleAntiLostDelay = {},
+            onToggleLiquidGlass = {},
+            onCyclePerformanceMode = {},
+            onMediaCommand = {},
+            onToggleHttpServer = {},
+            onOpenWatchFaceConfig = {},
+            onRequestBatteryOptimization = {},
+            initialPage = 0,
+        )
+    }
 }
 
 @WearPreviewDevices
 @Composable
 private fun WearAncsMediaPreview() {
-    WearAncsApp(
-        uiState = previewUiState(),
-        onStartOrReconnect = {},
-        onStopService = {},
-        onToggleWatchBluetooth = {},
-        onToggleRelayPaused = {},
-        onToggleAntiLost = {},
-        onCycleAntiLostDelay = {},
-        onToggleAppEnabled = { _, _ -> },
-        onMediaCommand = {},
-        onToggleHttpServer = {},
-        onOpenWatchFaceConfig = {},
-        onRequestBatteryOptimization = {},
-        initialPage = 1,
-    )
+    CompositionLocalProvider(LocalLiquidGlassStyle provides LiquidGlassDefaults.FrostedStyle) {
+        WearAncsApp(
+            uiState = previewUiState(),
+            onStartOrReconnect = {},
+            onStopService = {},
+            onToggleRelayPaused = {},
+            onToggleAntiLost = {},
+            onCycleAntiLostDelay = {},
+            onToggleLiquidGlass = {},
+            onCyclePerformanceMode = {},
+            onMediaCommand = {},
+            onToggleHttpServer = {},
+            onOpenWatchFaceConfig = {},
+            onRequestBatteryOptimization = {},
+            initialPage = 1,
+        )
+    }
 }
 
 @WearPreviewDevices
 @Composable
 private fun WearAncsServerPreview() {
-    WearAncsApp(
-        uiState = previewUiState(serverRunning = true),
-        onStartOrReconnect = {},
-        onStopService = {},
-        onToggleWatchBluetooth = {},
-        onToggleRelayPaused = {},
-        onToggleAntiLost = {},
-        onCycleAntiLostDelay = {},
-        onToggleAppEnabled = { _, _ -> },
-        onMediaCommand = {},
-        onToggleHttpServer = {},
-        onOpenWatchFaceConfig = {},
-        onRequestBatteryOptimization = {},
-        initialPage = 2,
-    )
+    CompositionLocalProvider(LocalLiquidGlassStyle provides LiquidGlassDefaults.FrostedStyle) {
+        WearAncsApp(
+            uiState = previewUiState(serverRunning = true),
+            onStartOrReconnect = {},
+            onStopService = {},
+            onToggleRelayPaused = {},
+            onToggleAntiLost = {},
+            onCycleAntiLostDelay = {},
+            onToggleLiquidGlass = {},
+            onCyclePerformanceMode = {},
+            onMediaCommand = {},
+            onToggleHttpServer = {},
+            onOpenWatchFaceConfig = {},
+            onRequestBatteryOptimization = {},
+            initialPage = 2,
+        )
+    }
 }

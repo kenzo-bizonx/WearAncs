@@ -15,35 +15,25 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.IOException
-import java.util.Locale
 
 private val Context.ancsDataStore: DataStore<Preferences> by preferencesDataStore(name = "wear_ancs_prefs")
-
-/**
- * Một ứng dụng iOS đã từng gửi thông báo qua ANCS và trạng thái bật/tắt lọc.
- */
-@Immutable
-data class AppFilterEntry(
-    val appId: String,
-    val displayName: String,
-    val enabled: Boolean = true,
-    val lastSeenMs: Long = 0L,
-)
 
 /**
  * Chế độ hiệu ứng/hiệu năng giao diện do người dùng chọn.
  */
 enum class UiPerformanceMode(val id: String, val label: String) {
     AUTO("auto", "Tự động"),
-    HIGH("high", "Cao"),
-    LOW("low", "Thấp");
+    FROSTED("frosted", "Frosted"),
+    SOFT("soft", "Soft"),
+    OFF("off", "Tắt");
 
     companion object {
-        fun fromId(id: String?): UiPerformanceMode =
-            entries.firstOrNull { it.id == id } ?: AUTO
+        fun fromId(id: String?): UiPerformanceMode = when (id) {
+            "high" -> FROSTED
+            "low" -> SOFT
+            else -> entries.firstOrNull { it.id == id } ?: AUTO
+        }
     }
 }
 
@@ -59,7 +49,6 @@ data class AncsPreferencesSnapshot(
     val uiLiquidGlassEnabled: Boolean = true,
     val uiPerformanceMode: UiPerformanceMode = UiPerformanceMode.AUTO,
     val lastDeviceAddress: String? = null,
-    val appFilters: List<AppFilterEntry> = emptyList(),
     val watchFaceConfig: WatchFaceConfig = WatchFaceConfig(),
 ) {
     companion object {
@@ -70,7 +59,7 @@ data class AncsPreferencesSnapshot(
 
 /**
  * Repository lưu cấu hình dịch vụ, trạng thái tạm dừng relay, địa chỉ iPhone gần nhất
- * và danh sách AppIdentifier đã từng nhận (bật/tắt theo từng app) bằng DataStore Preferences.
+ * bằng DataStore Preferences. (Đã bỏ lọc từng app, cho phép nhận tất cả thông báo từ iPhone qua ANCS).
  */
 class AncsPreferencesRepository(private val context: Context) {
 
@@ -82,15 +71,11 @@ class AncsPreferencesRepository(private val context: Context) {
         val UI_LIQUID_GLASS_ENABLED = booleanPreferencesKey("ui_liquid_glass_enabled")
         val UI_PERFORMANCE_MODE = stringPreferencesKey("ui_performance_mode")
         val LAST_DEVICE_ADDRESS = stringPreferencesKey("last_device_addr")
-        val APP_FILTERS_JSON = stringPreferencesKey("app_filters_json")
         val WF_ACCENT_ID = stringPreferencesKey("wf_accent_id")
         val WF_HAND_STYLE = stringPreferencesKey("wf_hand_style")
         val WF_LIQUID_GLASS = booleanPreferencesKey("wf_liquid_glass")
         val WF_BG_PATH = stringPreferencesKey("wf_bg_path")
     }
-
-    private var cachedRawFiltersJson: String? = null
-    private var cachedDecodedFilters: List<AppFilterEntry> = emptyList()
 
     val snapshotFlow: Flow<AncsPreferencesSnapshot> = context.ancsDataStore.data
         .catch { e ->
@@ -106,7 +91,6 @@ class AncsPreferencesRepository(private val context: Context) {
                 uiLiquidGlassEnabled = prefs[Keys.UI_LIQUID_GLASS_ENABLED] ?: true,
                 uiPerformanceMode = UiPerformanceMode.fromId(prefs[Keys.UI_PERFORMANCE_MODE]),
                 lastDeviceAddress = prefs[Keys.LAST_DEVICE_ADDRESS],
-                appFilters = decodeAppFiltersCached(prefs[Keys.APP_FILTERS_JSON]),
                 watchFaceConfig = WatchFaceConfig(
                     accent = WatchFaceAccent.fromId(prefs[Keys.WF_ACCENT_ID]),
                     handStyle = WatchFaceHandStyle.fromId(prefs[Keys.WF_HAND_STYLE]),
@@ -167,91 +151,5 @@ class AncsPreferencesRepository(private val context: Context) {
                 prefs[Keys.WF_BG_PATH] = path
             }
         }
-    }
-
-    suspend fun recordDiscoveredApp(
-        appId: String,
-        displayName: String,
-        nowMs: Long = System.currentTimeMillis(),
-    ) {
-        if (appId.isBlank()) return
-        context.ancsDataStore.edit { prefs ->
-            val current = decodeAppFiltersCached(prefs[Keys.APP_FILTERS_JSON]).toMutableList()
-            val idx = current.indexOfFirst { it.appId == appId }
-            if (idx >= 0) {
-                val existing = current[idx]
-                val updatedName = if (displayName.isNotBlank()) displayName else existing.displayName
-                current[idx] = existing.copy(displayName = updatedName, lastSeenMs = nowMs)
-            } else {
-                current.add(
-                    AppFilterEntry(
-                        appId = appId,
-                        displayName = displayName.ifBlank { appId },
-                        enabled = true,
-                        lastSeenMs = nowMs,
-                    ),
-                )
-            }
-            prefs[Keys.APP_FILTERS_JSON] = encodeAppFilters(current)
-        }
-    }
-
-    suspend fun setAppEnabled(appId: String, enabled: Boolean) {
-        context.ancsDataStore.edit { prefs ->
-            val current = decodeAppFiltersCached(prefs[Keys.APP_FILTERS_JSON]).toMutableList()
-            val idx = current.indexOfFirst { it.appId == appId }
-            if (idx >= 0) {
-                current[idx] = current[idx].copy(enabled = enabled)
-                prefs[Keys.APP_FILTERS_JSON] = encodeAppFilters(current)
-            }
-        }
-    }
-
-    @Synchronized
-    private fun decodeAppFiltersCached(raw: String?): List<AppFilterEntry> {
-        if (raw.isNullOrBlank()) return emptyList()
-        if (raw == cachedRawFiltersJson) return cachedDecodedFilters
-        val decoded = runCatching {
-            val arr = JSONArray(raw)
-            buildList(arr.length()) {
-                for (i in 0 until arr.length()) {
-                    val obj = arr.optJSONObject(i) ?: continue
-                    val appId = obj.optString("appId")
-                    if (appId.isBlank()) continue
-                    add(
-                        AppFilterEntry(
-                            appId = appId,
-                            displayName = obj.optString("displayName", appId),
-                            enabled = obj.optBoolean("enabled", true),
-                            lastSeenMs = obj.optLong("lastSeenMs", 0L),
-                        ),
-                    )
-                }
-            }.sortedWith(APP_FILTER_COMPARATOR)
-        }.getOrDefault(emptyList())
-
-        cachedRawFiltersJson = raw
-        cachedDecodedFilters = decoded
-        return decoded
-    }
-
-    private fun encodeAppFilters(list: List<AppFilterEntry>): String {
-        val arr = JSONArray()
-        for (entry in list) {
-            arr.put(
-                JSONObject().apply {
-                    put("appId", entry.appId)
-                    put("displayName", entry.displayName)
-                    put("enabled", entry.enabled)
-                    put("lastSeenMs", entry.lastSeenMs)
-                },
-            )
-        }
-        return arr.toString()
-    }
-
-    companion object {
-        private val APP_FILTER_COMPARATOR = compareByDescending<AppFilterEntry> { it.enabled }
-            .thenBy { it.displayName.lowercase(Locale.US) }
     }
 }

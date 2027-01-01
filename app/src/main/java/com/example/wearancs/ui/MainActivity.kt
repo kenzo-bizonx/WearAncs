@@ -40,11 +40,20 @@ import kotlinx.coroutines.launch
  */
 class MainActivity : ComponentActivity() {
 
-    private lateinit var preferencesRepo: AncsPreferencesRepository
-    private lateinit var wallpaperServer: WallpaperHttpServer
+    private val preferencesRepo by lazy { AncsPreferencesRepository(applicationContext) }
+    private val wallpaperServer by lazy {
+        WallpaperHttpServer(applicationContext) { savedPath ->
+            preferencesRepo.setWatchFaceBackgroundPath(savedPath)
+            AncsRuntimeState.addLog(
+                if (savedPath != null) "Đã cập nhật ảnh nền mặt đồng hồ" else "Đã đặt lại nền mặc định",
+            )
+        }
+    }
+    private val performanceMonitor by lazy { AdaptivePerformanceMonitor(applicationContext) }
     private var ignoringBatteryOptimizations by mutableStateOf(false)
     private var hasRequiredPermissions by mutableStateOf(false)
     private var latestAntiLostDelay = AncsPreferencesSnapshot.DEFAULT_ANTI_LOST_DELAY_SECONDS
+    private var latestPerformanceMode = com.example.wearancs.data.UiPerformanceMode.AUTO
 
     private val bluetoothReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -52,12 +61,6 @@ class MainActivity : ComponentActivity() {
                 refreshWatchBluetoothState()
             }
         }
-    }
-
-    private val enableBluetoothLauncher = registerForActivityResult(
-        ActivityResultContracts.StartActivityForResult(),
-    ) {
-        refreshWatchBluetoothState()
     }
 
     private val permissionsLauncher = registerForActivityResult(
@@ -77,22 +80,69 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        preferencesRepo = AncsPreferencesRepository(applicationContext)
-        wallpaperServer = WallpaperHttpServer(applicationContext) { savedPath ->
-            preferencesRepo.setWatchFaceBackgroundPath(savedPath)
-            AncsRuntimeState.addLog(
-                if (savedPath != null) "Đã cập nhật ảnh nền mặt đồng hồ" else "Đã đặt lại nền mặc định",
-            )
-        }
 
         setContent {
             val ambientModeManager = rememberAmbientModeManager()
-            val runtimeState by AncsRuntimeState.state.collectAsStateWithLifecycle()
-            val serverState by wallpaperServer.state.collectAsStateWithLifecycle()
-            val prefsState by preferencesRepo.snapshotFlow.collectAsStateWithLifecycle(
-                initialValue = AncsPreferencesSnapshot(),
-            )
-            latestAntiLostDelay = prefsState.antiLostDelaySeconds
+            var isColdLaunchComplete by remember { mutableStateOf(false) }
+
+            val runtimeState by if (isColdLaunchComplete) {
+                AncsRuntimeState.state.collectAsStateWithLifecycle()
+            } else {
+                remember { mutableStateOf(com.example.wearancs.data.AncsUiRuntimeState()) }
+            }
+
+            val serverState by if (isColdLaunchComplete) {
+                wallpaperServer.state.collectAsStateWithLifecycle()
+            } else {
+                remember { mutableStateOf(com.example.wearancs.server.HttpServerUiState()) }
+            }
+
+            val perfSnapshot by if (isColdLaunchComplete) {
+                performanceMonitor.snapshot.collectAsStateWithLifecycle()
+            } else {
+                remember { mutableStateOf(DevicePerformanceSnapshot()) }
+            }
+
+            val prefsState by if (isColdLaunchComplete) {
+                preferencesRepo.snapshotFlow.collectAsStateWithLifecycle(initialValue = AncsPreferencesSnapshot())
+            } else {
+                remember { mutableStateOf(AncsPreferencesSnapshot()) }
+            }
+
+            // Báo hệ điều hành Android là UI đã được vẽ xong hoàn toàn (Frame 0), mở app cực nhanh < 1s
+            androidx.compose.runtime.LaunchedEffect(Unit) {
+                reportFullyDrawn()
+                isColdLaunchComplete = true
+                refreshSystemFlags()
+            }
+
+            if (isColdLaunchComplete) {
+                latestAntiLostDelay = prefsState.antiLostDelaySeconds
+                latestPerformanceMode = prefsState.uiPerformanceMode
+            }
+
+            val performanceStatus by remember(
+                perfSnapshot,
+                prefsState.uiLiquidGlassEnabled,
+                prefsState.uiPerformanceMode,
+            ) {
+                androidx.compose.runtime.derivedStateOf {
+                    perfSnapshot.resolveStatus(
+                        liquidGlassEnabled = prefsState.uiLiquidGlassEnabled,
+                        mode = prefsState.uiPerformanceMode,
+                    )
+                }
+            }
+
+            val glassStyle by remember(performanceStatus.effectiveTier, isColdLaunchComplete) {
+                androidx.compose.runtime.derivedStateOf {
+                    if (isColdLaunchComplete) {
+                        LiquidGlassDefaults.styleFor(performanceStatus.effectiveTier)
+                    } else {
+                        LiquidGlassDefaults.OffStyle
+                    }
+                }
+            }
 
             val uiState = remember(
                 runtimeState,
@@ -100,7 +150,8 @@ class MainActivity : ComponentActivity() {
                 prefsState.relayPaused,
                 prefsState.antiLostEnabled,
                 prefsState.antiLostDelaySeconds,
-                prefsState.appFilters,
+                prefsState.uiLiquidGlassEnabled,
+                performanceStatus,
                 ignoringBatteryOptimizations,
                 hasRequiredPermissions,
             ) {
@@ -110,7 +161,8 @@ class MainActivity : ComponentActivity() {
                     relayPaused = prefsState.relayPaused,
                     antiLostEnabled = prefsState.antiLostEnabled,
                     antiLostDelaySeconds = prefsState.antiLostDelaySeconds,
-                    appFilters = prefsState.appFilters,
+                    liquidGlassEnabled = prefsState.uiLiquidGlassEnabled,
+                    performanceStatus = performanceStatus,
                     ignoringBatteryOptimizations = ignoringBatteryOptimizations,
                     hasPermissions = hasRequiredPermissions,
                 )
@@ -118,7 +170,6 @@ class MainActivity : ComponentActivity() {
 
             val onStartOrReconnect = remember { { ensurePermissionsAndStart() } }
             val onStopService = remember { { stopBridgeService() } }
-            val onToggleWatchBluetooth = remember { { handleToggleWatchBluetooth() } }
             val onToggleRelayPaused = remember {
                 { paused: Boolean ->
                     lifecycleScope.launch {
@@ -142,14 +193,15 @@ class MainActivity : ComponentActivity() {
                 }
             }
             val onCycleAntiLostDelay = remember { { cycleAntiLostDelay() } }
-            val onToggleAppEnabled = remember {
-                { appId: String, enabled: Boolean ->
+            val onToggleLiquidGlass = remember {
+                { enabled: Boolean ->
                     lifecycleScope.launch {
-                        preferencesRepo.setAppEnabled(appId, enabled)
+                        preferencesRepo.setUiLiquidGlassEnabled(enabled)
                     }
                     Unit
                 }
             }
+            val onCyclePerformanceMode = remember { { cyclePerformanceMode() } }
             val onMediaCommand = remember { { commandId: Byte -> sendMediaCommand(commandId) } }
             val onToggleHttpServer = remember { { toggleWallpaperServer() } }
             val onOpenWatchFaceConfig = remember { { openWatchFaceConfig() } }
@@ -157,16 +209,17 @@ class MainActivity : ComponentActivity() {
 
             CompositionLocalProvider(
                 LocalAmbientModeManager provides ambientModeManager,
+                LocalLiquidGlassStyle provides glassStyle,
             ) {
                 WearAncsApp(
                     uiState = uiState,
                     onStartOrReconnect = onStartOrReconnect,
                     onStopService = onStopService,
-                    onToggleWatchBluetooth = onToggleWatchBluetooth,
                     onToggleRelayPaused = onToggleRelayPaused,
                     onToggleAntiLost = onToggleAntiLost,
                     onCycleAntiLostDelay = onCycleAntiLostDelay,
-                    onToggleAppEnabled = onToggleAppEnabled,
+                    onToggleLiquidGlass = onToggleLiquidGlass,
+                    onCyclePerformanceMode = onCyclePerformanceMode,
                     onMediaCommand = onMediaCommand,
                     onToggleHttpServer = onToggleHttpServer,
                     onOpenWatchFaceConfig = onOpenWatchFaceConfig,
@@ -174,7 +227,6 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
-        refreshSystemFlags()
     }
 
     override fun onStart() {
@@ -186,10 +238,12 @@ class MainActivity : ComponentActivity() {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(bluetoothReceiver, filter)
         }
+        performanceMonitor.start()
         refreshWatchBluetoothState()
     }
 
     override fun onStop() {
+        performanceMonitor.stop()
         runCatching { unregisterReceiver(bluetoothReceiver) }
         super.onStop()
     }
@@ -200,9 +254,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (::wallpaperServer.isInitialized) {
-            wallpaperServer.release()
-        }
+        runCatching { wallpaperServer.release() }
         super.onDestroy()
     }
 
@@ -219,6 +271,14 @@ class MainActivity : ComponentActivity() {
             startActivity(Intent(this, WatchFaceConfigActivity::class.java))
         }.onFailure { e ->
             AncsRuntimeState.addLog("Không mở được cấu hình mặt đồng hồ: ${e.message}")
+        }
+    }
+
+    private fun cyclePerformanceMode() {
+        val modes = com.example.wearancs.data.UiPerformanceMode.entries
+        val next = modes[(modes.indexOf(latestPerformanceMode) + 1) % modes.size]
+        lifecycleScope.launch {
+            preferencesRepo.setUiPerformanceMode(next)
         }
     }
 
@@ -243,33 +303,6 @@ class MainActivity : ComponentActivity() {
             val adapter = getSystemService(BluetoothManager::class.java)?.adapter
             val enabled = adapter?.isEnabled == true
             AncsRuntimeState.setWatchBluetoothEnabled(enabled)
-        }
-    }
-
-    /**
-     * Bật/tắt Bluetooth đồng hồ không dùng API deprecated trên Android 13/14/15/16:
-     * - Khi BT đang TẮT: mở dialog hệ thống ACTION_REQUEST_ENABLE.
-     * - Khi BT đang BẬT: mở Settings Bluetooth để người dùng tắt (Android 13+ chặn app tự tắt BT).
-     */
-    private fun handleToggleWatchBluetooth() {
-        val adapter = getSystemService(BluetoothManager::class.java)?.adapter
-        val enabled = adapter?.isEnabled == true
-        if (!enabled) {
-            runCatching {
-                enableBluetoothLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
-            }.onFailure {
-                openBluetoothSettings()
-            }
-        } else {
-            openBluetoothSettings()
-        }
-    }
-
-    private fun openBluetoothSettings() {
-        runCatching {
-            startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
-        }.onFailure { e ->
-            AncsRuntimeState.addLog("Không mở được cài đặt BT: ${e.message}")
         }
     }
 

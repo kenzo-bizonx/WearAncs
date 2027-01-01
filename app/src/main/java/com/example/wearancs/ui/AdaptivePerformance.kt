@@ -16,13 +16,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.util.Locale
 
 /**
- * Bậc chất lượng hiệu ứng thực tế sau khi kết hợp cấu hình thiết bị, nhiệt độ,
- * chế độ tiết kiệm pin, khung hình rớt và lựa chọn thủ công của người dùng.
+ * Bậc chất lượng kính lỏng chuẩn Visual Style (Soft glass & Frosted glass)
+ * tự động giảm tải trên chip yếu hoặc khi phát hiện rớt khung hình.
  */
 enum class EffectiveGlassTier(val label: String) {
-    HIGH("Cao"),
-    MEDIUM("Vừa"),
-    LOW("Thấp"),
+    FROSTED("Frosted"),
+    SOFT("Soft"),
     OFF("Tắt"),
 }
 
@@ -45,11 +44,10 @@ data class DevicePerformanceSnapshot(
     fun autoTier(): EffectiveGlassTier = when {
         powerSaveMode -> EffectiveGlassTier.OFF
         thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE -> EffectiveGlassTier.OFF
-        thermalElevated || jankDetected -> EffectiveGlassTier.LOW
+        thermalElevated || jankDetected -> EffectiveGlassTier.SOFT
         isLowRamDevice || totalRamMb < 1100 || cpuCores <= 2 || sdkInt < Build.VERSION_CODES.S ->
-            EffectiveGlassTier.LOW
-        totalRamMb < 1600 -> EffectiveGlassTier.MEDIUM
-        else -> EffectiveGlassTier.HIGH
+            EffectiveGlassTier.SOFT
+        else -> EffectiveGlassTier.FROSTED
     }
 
     fun resolveStatus(
@@ -65,24 +63,30 @@ data class DevicePerformanceSnapshot(
             )
         }
         return when (mode) {
-            UiPerformanceMode.HIGH -> AdaptivePerformanceStatus(
+            UiPerformanceMode.FROSTED -> AdaptivePerformanceStatus(
                 mode = mode,
                 effectiveTier = if (thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE) {
-                    EffectiveGlassTier.LOW
+                    EffectiveGlassTier.SOFT
                 } else {
-                    EffectiveGlassTier.HIGH
+                    EffectiveGlassTier.FROSTED
                 },
                 reason = if (thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE) {
-                    "Quá nhiệt -> hạ tạm về Thấp"
+                    "Quá nhiệt -> hạ tạm về Soft"
                 } else {
-                    "Thủ công: Cao"
+                    "Thủ công: Frosted"
                 },
             )
 
-            UiPerformanceMode.LOW -> AdaptivePerformanceStatus(
+            UiPerformanceMode.SOFT -> AdaptivePerformanceStatus(
                 mode = mode,
-                effectiveTier = EffectiveGlassTier.LOW,
-                reason = "Thủ công: Thấp (mượt & nhẹ)",
+                effectiveTier = EffectiveGlassTier.SOFT,
+                reason = "Thủ công: Soft (trong suốt nhẹ)",
+            )
+
+            UiPerformanceMode.OFF -> AdaptivePerformanceStatus(
+                mode = mode,
+                effectiveTier = EffectiveGlassTier.OFF,
+                reason = "Thủ công: Tắt",
             )
 
             UiPerformanceMode.AUTO -> {
@@ -91,10 +95,9 @@ data class DevicePerformanceSnapshot(
                     powerSaveMode -> "Tiết kiệm pin"
                     thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE -> "Máy nóng"
                     thermalElevated -> "Nhiệt tăng nhẹ"
-                    jankDetected -> "Phát hiện rớt khung hình"
+                    jankDetected -> "Phát hiện rớt khung hình -> Soft"
                     isLowRamDevice || totalRamMb < 1100 -> "RAM thấp ($ramGb GB)"
                     cpuCores <= 2 -> "$cpuCores nhân CPU"
-                    sdkInt < Build.VERSION_CODES.S -> "Wear OS 3.0"
                     else -> "$ramGb GB · $cpuCores nhân"
                 }
                 AdaptivePerformanceStatus(
@@ -110,8 +113,8 @@ data class DevicePerformanceSnapshot(
 @Immutable
 data class AdaptivePerformanceStatus(
     val mode: UiPerformanceMode = UiPerformanceMode.AUTO,
-    val effectiveTier: EffectiveGlassTier = EffectiveGlassTier.HIGH,
-    val reason: String = "Auto -> Cao",
+    val effectiveTier: EffectiveGlassTier = EffectiveGlassTier.FROSTED,
+    val reason: String = "Auto -> Frosted",
 )
 
 /**
@@ -143,12 +146,11 @@ class AdaptivePerformanceMonitor(private val context: Context) {
         _snapshot.value = _snapshot.value.copy(thermalStatus = status)
     }
 
-    private val frameCallback = object : Choreographer.FrameCallback {
+    private val frameCallback: Choreographer.FrameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             if (!started) return
             if (lastFrameNanos != 0L) {
                 val deltaMs = (frameTimeNanos - lastFrameNanos) / 1_000_000L
-                // > 36ms (~< 27 FPS) được xem là khung hình trễ
                 if (deltaMs > SLOW_FRAME_MS) {
                     slowFrameCount++
                 }

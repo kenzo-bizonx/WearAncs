@@ -20,6 +20,11 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -110,6 +115,55 @@ class AncsBleManager(
     private var mediaState = AmsMediaState()
     private var pendingTruncatedAttr: Pair<Int, Int>? = null
     private val pendingTruncatedQueue = ArrayDeque<Pair<Int, Int>>()
+
+    // ---- Pin đồng hồ & Dữ liệu sức khỏe gửi lên iPhone via BLE GATT ----
+    private var watchBatteryPercent = 100
+    private var watchHeartRate = 72
+    private var watchStepCount = 0
+
+    private val watchBatteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_BATTERY_CHANGED) {
+                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+                if (level >= 0 && scale > 0) {
+                    val percent = (level * 100 / scale).coerceIn(0, 100)
+                    if (watchBatteryPercent != percent) {
+                        watchBatteryPercent = percent
+                        AncsRuntimeState.setWatchBatteryPercent(percent)
+                        notifyGattWatchBattery(percent)
+                    }
+                }
+            }
+        }
+    }
+
+    private val sensorManager by lazy { context.getSystemService(SensorManager::class.java) }
+
+    private val sensorListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            when (event.sensor.type) {
+                Sensor.TYPE_HEART_RATE -> {
+                    val bpm = event.values.firstOrNull()?.toInt()?.coerceAtLeast(0) ?: return
+                    if (bpm > 0 && watchHeartRate != bpm) {
+                        watchHeartRate = bpm
+                        AncsRuntimeState.setWatchHeartRate(bpm)
+                        notifyGattWatchHeartRate(bpm)
+                    }
+                }
+                Sensor.TYPE_STEP_COUNTER -> {
+                    val steps = event.values.firstOrNull()?.toInt()?.coerceAtLeast(0) ?: return
+                    if (steps > 0 && watchStepCount != steps) {
+                        watchStepCount = steps
+                        AncsRuntimeState.setWatchStepCount(steps)
+                        notifyGattWatchSteps(steps)
+                    }
+                }
+            }
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
 
     // ---- Hàng đợi thao tác GATT tuần tự (chạy trên mainHandler) ----
     private val ops = ArrayDeque<() -> Boolean>()
@@ -354,18 +408,20 @@ class AncsBleManager(
         val bm = bluetoothManager ?: return
         try {
             if (gattServer == null) {
-                // Chỉ mở GATT Server để lắng nghe iPhone kết nối vào; không thêm dịch vụ ANCS giả.
                 gattServer = bm.openGattServer(context, serverCallback)
+                gattServer?.let { setupWatchGattServices(it) }
             }
         } catch (e: SecurityException) {
             emitStatus(BleConnectionStatus.DISCONNECTED, "Thiếu quyền Bluetooth: ${e.message}")
             return
         }
+        registerWatchSensorsAndBattery()
         startAdvertising(forceRestart = false)
         tryAttachConnectedIphone()
     }
 
     private fun stopBluetoothStack() {
+        unregisterWatchSensorsAndBattery()
         mainHandler.removeCallbacks(reconnectRunnable)
         mainHandler.removeCallbacks(subscribeWatchdog)
         mainHandler.removeCallbacks(dataTimeout)
@@ -519,6 +575,142 @@ class AncsBleManager(
         }
     }
 
+    private fun setupWatchGattServices(server: BluetoothGattServer) {
+        runCatching {
+            val bSvc = BluetoothGattService(AncsUuids.BATTERY_SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+            val bChar = BluetoothGattCharacteristic(
+                AncsUuids.BATTERY_LEVEL,
+                BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                BluetoothGattCharacteristic.PERMISSION_READ,
+            )
+            bChar.addDescriptor(
+                BluetoothGattDescriptor(
+                    AncsUuids.CCCD,
+                    BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE,
+                ),
+            )
+            bSvc.addCharacteristic(bChar)
+            server.addService(bSvc)
+        }
+
+        runCatching {
+            val hrSvc = BluetoothGattService(AncsUuids.HEART_RATE_SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+            val hrChar = BluetoothGattCharacteristic(
+                AncsUuids.HEART_RATE_MEASUREMENT,
+                BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                0,
+            )
+            hrChar.addDescriptor(
+                BluetoothGattDescriptor(
+                    AncsUuids.CCCD,
+                    BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE,
+                ),
+            )
+            hrSvc.addCharacteristic(hrChar)
+            server.addService(hrSvc)
+        }
+
+        runCatching {
+            val fSvc = BluetoothGattService(AncsUuids.FITNESS_SERVICE, BluetoothGattService.SERVICE_TYPE_PRIMARY)
+            val sChar = BluetoothGattCharacteristic(
+                AncsUuids.STEP_COUNT_MEASUREMENT,
+                BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_NOTIFY,
+                BluetoothGattCharacteristic.PERMISSION_READ,
+            )
+            sChar.addDescriptor(
+                BluetoothGattDescriptor(
+                    AncsUuids.CCCD,
+                    BluetoothGattDescriptor.PERMISSION_READ or BluetoothGattDescriptor.PERMISSION_WRITE,
+                ),
+            )
+            fSvc.addCharacteristic(sChar)
+            server.addService(fSvc)
+        }
+    }
+
+    private fun registerWatchSensorsAndBattery() {
+        runCatching {
+            val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                context.registerReceiver(watchBatteryReceiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                context.registerReceiver(watchBatteryReceiver, filter)
+            }
+        }
+        val sm = sensorManager ?: return
+        runCatching {
+            sm.getDefaultSensor(Sensor.TYPE_HEART_RATE)?.let {
+                sm.registerListener(sensorListener, it, SensorManager.SENSOR_DELAY_NORMAL)
+            }
+        }
+        runCatching {
+            sm.getDefaultSensor(Sensor.TYPE_STEP_COUNTER)?.let {
+                sm.registerListener(sensorListener, it, SensorManager.SENSOR_DELAY_NORMAL)
+            }
+        }
+    }
+
+    private fun unregisterWatchSensorsAndBattery() {
+        runCatching { context.unregisterReceiver(watchBatteryReceiver) }
+        runCatching { sensorManager?.unregisterListener(sensorListener) }
+    }
+
+    private fun notifyGattWatchBattery(percent: Int) {
+        val server = gattServer ?: return
+        val dev = targetDevice ?: return
+        val svc = server.getService(AncsUuids.BATTERY_SERVICE) ?: return
+        val char = svc.getCharacteristic(AncsUuids.BATTERY_LEVEL) ?: return
+        char.value = byteArrayOf(percent.toByte())
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                server.notifyCharacteristicChanged(dev, char, false, byteArrayOf(percent.toByte()))
+            } else {
+                @Suppress("DEPRECATION")
+                server.notifyCharacteristicChanged(dev, char, false)
+            }
+        }
+    }
+
+    private fun notifyGattWatchHeartRate(bpm: Int) {
+        val server = gattServer ?: return
+        val dev = targetDevice ?: return
+        val svc = server.getService(AncsUuids.HEART_RATE_SERVICE) ?: return
+        val char = svc.getCharacteristic(AncsUuids.HEART_RATE_MEASUREMENT) ?: return
+        val data = byteArrayOf(0x00, bpm.toByte())
+        char.value = data
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                server.notifyCharacteristicChanged(dev, char, false, data)
+            } else {
+                @Suppress("DEPRECATION")
+                server.notifyCharacteristicChanged(dev, char, false)
+            }
+        }
+    }
+
+    private fun notifyGattWatchSteps(steps: Int) {
+        val server = gattServer ?: return
+        val dev = targetDevice ?: return
+        val svc = server.getService(AncsUuids.FITNESS_SERVICE) ?: return
+        val char = svc.getCharacteristic(AncsUuids.STEP_COUNT_MEASUREMENT) ?: return
+        val data = byteArrayOf(
+            (steps and 0xFF).toByte(),
+            ((steps shr 8) and 0xFF).toByte(),
+            ((steps shr 16) and 0xFF).toByte(),
+            ((steps shr 24) and 0xFF).toByte(),
+        )
+        char.value = data
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                server.notifyCharacteristicChanged(dev, char, false, data)
+            } else {
+                @Suppress("DEPRECATION")
+                server.notifyCharacteristicChanged(dev, char, false)
+            }
+        }
+    }
+
     // ---------------- GATT Server ----------------
     private val serverCallback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
@@ -534,6 +726,56 @@ class AncsBleManager(
                     }, 300L)
                 } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                     log("iPhone ngắt GATT Server (status=$status)")
+                }
+            }
+        }
+
+        override fun onCharacteristicReadRequest(
+            device: BluetoothDevice,
+            requestId: Int,
+            offset: Int,
+            characteristic: BluetoothGattCharacteristic,
+        ) {
+            mainHandler.post {
+                val server = gattServer ?: return@post
+                when (characteristic.uuid) {
+                    AncsUuids.BATTERY_LEVEL -> {
+                        val value = byteArrayOf(watchBatteryPercent.toByte())
+                        server.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+                    }
+                    AncsUuids.STEP_COUNT_MEASUREMENT -> {
+                        val steps = watchStepCount
+                        val value = byteArrayOf(
+                            (steps and 0xFF).toByte(),
+                            ((steps shr 8) and 0xFF).toByte(),
+                            ((steps shr 16) and 0xFF).toByte(),
+                            ((steps shr 24) and 0xFF).toByte(),
+                        )
+                        server.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+                    }
+                    else -> {
+                        server.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
+                    }
+                }
+            }
+        }
+
+        override fun onDescriptorWriteRequest(
+            device: BluetoothDevice,
+            requestId: Int,
+            descriptor: BluetoothGattDescriptor,
+            preparedWrite: Boolean,
+            responseNeeded: Boolean,
+            offset: Int,
+            value: ByteArray?,
+        ) {
+            mainHandler.post {
+                val server = gattServer ?: return@post
+                if (descriptor.uuid == AncsUuids.CCCD) {
+                    descriptor.value = value
+                    if (responseNeeded) {
+                        server.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, value)
+                    }
                 }
             }
         }
