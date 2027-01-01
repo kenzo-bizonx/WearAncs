@@ -1,10 +1,8 @@
 package com.example.wearancs.service
 
-import android.Manifest
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.util.Log
 import com.example.wearancs.data.AncsPreferencesRepository
 import kotlinx.coroutines.CoroutineScope
@@ -21,10 +19,7 @@ class BootReceiver : BroadcastReceiver() {
             return
         }
 
-        val hasAllPerms = REQUIRED_PERMISSIONS.all {
-            context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED
-        }
-        if (!hasAllPerms) {
+        if (!AncsForegroundService.hasAllRuntimePermissions(context)) {
             Log.w(TAG, "BootReceiver: thiếu quyền BLE/thông báo, bỏ qua tự khởi động")
             return
         }
@@ -50,11 +45,5 @@ class BootReceiver : BroadcastReceiver() {
 
     companion object {
         private const val TAG = "AncsBridge"
-        private val REQUIRED_PERMISSIONS = arrayOf(
-            Manifest.permission.BLUETOOTH_CONNECT,
-            Manifest.permission.BLUETOOTH_ADVERTISE,
-            Manifest.permission.BLUETOOTH_SCAN,
-            Manifest.permission.POST_NOTIFICATIONS,
-        )
     }
 }

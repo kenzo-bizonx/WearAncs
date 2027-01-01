@@ -1,6 +1,7 @@
 package com.example.wearancs.ui
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.wear.compose.material3.ColorScheme
@@ -34,7 +35,9 @@ private val FallbackDarkColorScheme = ColorScheme(
 @Composable
 fun WearAncsTheme(content: @Composable () -> Unit) {
     val context = LocalContext.current
-    val colorScheme = dynamicColorScheme(context) ?: FallbackDarkColorScheme
+    val colorScheme = remember(context) {
+        dynamicColorScheme(context) ?: FallbackDarkColorScheme
+    }
     MaterialTheme(
         colorScheme = colorScheme,
         content = content,

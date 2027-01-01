@@ -20,6 +20,7 @@ object AncsParser {
     private const val MAX_TITLE_BYTES = 128
     private const val MAX_SUBTITLE_BYTES = 128
     private const val MAX_MESSAGE_BYTES = 512
+    private const val MAX_ATTR_VALUE_BYTES = 1024
 
     /**
      * Giải mã gói Notification Source cố định 8 byte:
@@ -86,6 +87,9 @@ object AncsParser {
             val attrId = buffer[pos].toInt() and 0xFF
             val attrLen = (buffer[pos + 1].toInt() and 0xFF) or
                 ((buffer[pos + 2].toInt() and 0xFF) shl 8)
+            if (attrLen > MAX_ATTR_VALUE_BYTES) {
+                return AncsParseResult.Invalid("attrLen=$attrLen vượt giới hạn $MAX_ATTR_VALUE_BYTES")
+            }
             val valueStart = pos + 3
             val valueEnd = valueStart + attrLen
             if (valueEnd > buffer.size) return AncsParseResult.NeedMoreData
@@ -140,6 +144,9 @@ object AncsParser {
         val attrId = buffer[pos].toInt() and 0xFF
         val attrLen = (buffer[pos + 1].toInt() and 0xFF) or
             ((buffer[pos + 2].toInt() and 0xFF) shl 8)
+        if (attrLen > MAX_ATTR_VALUE_BYTES) {
+            return AncsParseResult.Invalid("appAttrLen=$attrLen vượt giới hạn $MAX_ATTR_VALUE_BYTES")
+        }
         val valueStart = pos + 3
         val valueEnd = valueStart + attrLen
         if (valueEnd > buffer.size) return AncsParseResult.NeedMoreData

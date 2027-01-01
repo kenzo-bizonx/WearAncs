@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="200dp"
+    android:height="200dp"
+    android:viewportWidth="200"
+    android:viewportHeight="200">
+    <!-- Nền OLED tối kiểu Liquid Glass -->
+    <path
+        android:fillColor="#0B1020"
+        android:pathData="M100,0 A100,100 0 1,0 100,200 A100,100 0 1,0 100,0 Z" />
+    <!-- Vòng kính lỏng -->
+    <path
+        android:fillColor="#1A8AB4F8"
+        android:pathData="M100,14 A86,86 0 1,0 100,186 A86,86 0 1,0 100,14 Z"
+        android:strokeColor="#66FFFFFF"
+        android:strokeWidth="2" />
+    <!-- 2 slot complication -->
+    <path
+        android:fillColor="#26FFFFFF"
+        android:pathData="M56,100 m-20,0 a20,20 0 1,0 40,0 a20,20 0 1,0 -40,0"
+        android:strokeColor="#559CD4B6"
+        android:strokeWidth="1.5" />
+    <path
+        android:fillColor="#26FFFFFF"
+        android:pathData="M144,100 m-20,0 a20,20 0 1,0 40,0 a20,20 0 1,0 -40,0"
+        android:strokeColor="#558AB4F8"
+        android:strokeWidth="1.5" />
+    <!-- Kim giờ -->
+    <path
+        android:pathData="M100,100 L72,72"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="6" />
+    <!-- Kim phút -->
+    <path
+        android:pathData="M100,100 L138,56"
+        android:strokeColor="#FF8AB4F8"
+        android:strokeLineCap="round"
+        android:strokeWidth="4" />
+    <!-- Tâm kim -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M100,100 m-5,0 a5,5 0 1,0 10,0 a5,5 0 1,0 -10,0" />
+</vector>

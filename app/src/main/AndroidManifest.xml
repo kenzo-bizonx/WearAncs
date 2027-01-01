@@ -6,6 +6,14 @@
         android:name="android.hardware.bluetooth_le"
         android:required="true" />
 
+    <!-- Quyền BLE legacy cho Wear OS 3.0 (Android 11 / API 30) -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+
     <!-- Quyền BLE runtime trên Android 12+ (API 31+) -->
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
@@ -22,6 +30,13 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- Local HTTP Server tải ảnh nền qua Wi-Fi cùng mạng với iPhone -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- Wake lock nhẹ cho WatchFaceService vẽ khung hình an toàn -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <application
         android:allowBackup="false"
@@ -42,10 +57,85 @@
             </intent-filter>
         </activity>
 
+        <!-- Activity cấu hình màu / kim / kính lỏng / ảnh nền cho Watch Face ngay trên đồng hồ -->
+        <activity
+            android:name=".watchface.WatchFaceConfigActivity"
+            android:exported="true"
+            android:label="Cấu hình Mặt đồng hồ"
+            android:launchMode="singleTop"
+            android:taskAffinity="">
+            <intent-filter>
+                <action android:name="com.example.wearancs.action.WATCH_FACE_CONFIG" />
+                <category android:name="com.google.android.wearable.watchface.category.WEARABLE_CONFIGURATION" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name=".service.AncsForegroundService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+
+        <!-- Watch Face hiện đại kiểu Liquid Glass có 2 slot Complication -->
+        <service
+            android:name=".watchface.LiquidGlassWatchFaceService"
+            android:directBootAware="true"
+            android:exported="true"
+            android:label="ANCS Liquid Glass"
+            android:permission="android.permission.BIND_WALLPAPER">
+            <intent-filter>
+                <action android:name="android.service.wallpaper.WallpaperService" />
+                <category android:name="com.google.android.wearable.watchface.category.WATCH_FACE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.wallpaper"
+                android:resource="@xml/watch_face" />
+            <meta-data
+                android:name="com.google.android.wearable.watchface.preview"
+                android:resource="@drawable/watch_face_preview" />
+            <meta-data
+                android:name="com.google.android.wearable.watchface.preview_circular"
+                android:resource="@drawable/watch_face_preview" />
+            <meta-data
+                android:name="com.google.android.wearable.watchface.wearableConfigurationAction"
+                android:value="com.example.wearancs.action.WATCH_FACE_CONFIG" />
+        </service>
+
+        <!-- Complication: % Pin iPhone (từ BAS StateFlow) -->
+        <service
+            android:name=".complication.IphoneBatteryComplicationService"
+            android:exported="true"
+            android:icon="@android:drawable/ic_lock_idle_charging"
+            android:label="Pin iPhone"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="RANGED_VALUE,SHORT_TEXT" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="0" />
+        </service>
+
+        <!-- Complication: Số thông báo chưa đọc / đã nhận (từ ANCS) -->
+        <service
+            android:name=".complication.UnreadCountComplicationService"
+            android:exported="true"
+            android:icon="@android:drawable/stat_notify_chat"
+            android:label="Thông báo iPhone"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="SHORT_TEXT,RANGED_VALUE" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="0" />
+        </service>
 
         <receiver
             android:name=".service.BootReceiver"

@@ -9,7 +9,7 @@ android {
 
     defaultConfig {
         applicationId = "com.example.wearancs"
-        minSdk = 33
+        minSdk = 30
         targetSdk = 36
         versionCode = 2
         versionName = "2.0"
@@ -47,4 +47,12 @@ dependencies {
     // Persistence & Coroutines
     implementation("androidx.datastore:datastore-preferences:1.3.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
+
+    // Jetpack Watch Face & Complications
+    implementation("androidx.wear.watchface:watchface:1.2.1")
+    implementation("androidx.wear.watchface:watchface-complications-rendering:1.2.1")
+    implementation("androidx.wear.watchface:watchface-complications-data-source-ktx:1.3.0")
+
+    // Lightweight QR code generation for local HTTP upload URL
+    implementation("com.google.zxing:core:3.6.0")
 }

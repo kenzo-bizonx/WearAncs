@@ -20,12 +20,16 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
 import android.util.Log
 import com.example.wearancs.data.AncsRuntimeState
 import com.example.wearancs.data.BleConnectionStatus
+import com.example.wearancs.parser.AmsEntityUpdate
+import com.example.wearancs.parser.AmsMediaState
+import com.example.wearancs.parser.AmsParser
 import com.example.wearancs.parser.AncsAppAttributes
 import com.example.wearancs.parser.AncsNotificationDetails
 import com.example.wearancs.parser.AncsNotificationEvent
@@ -45,8 +49,10 @@ import java.util.concurrent.ConcurrentHashMap
  * - GATT Client hỗ trợ `autoConnect` cho thiết bị đã ghép đôi + reconnect exponential backoff.
  * - Kích hoạt ghép đôi SMP bằng CCCD-first (Data Source trước, Notification Source sau, xác minh Control Point),
  *   kèm reset trạng thái sau khi `BOND_BONDED` và watchdog 4s.
- * - Hàng đợi GATT tuần tự, gom gói Data Source, gọi GetNotificationAttributes (AppIdentifier/Title/Subtitle/Message)
- *   và GetAppAttributes (DisplayName), khử trùng lặp theo NotificationUID.
+ * - Mọi callback BLE (Binder thread) được chuyển về `mainHandler` để loại bỏ hoàn toàn race condition.
+ * - Hàng đợi GATT tuần tự, gom gói Data Source có giới hạn kích thước, gọi GetNotificationAttributes
+ *   (AppIdentifier/Title/Subtitle/Message) và GetAppAttributes (DisplayName), khử trùng lặp theo NotificationUID.
+ * - Tương thích API 30 (Wear OS 3.0) đến API 37, không dùng API deprecated trên Android 14/15/16.
  */
 @SuppressLint("MissingPermission")
 class AncsBleManager(
@@ -55,6 +61,7 @@ class AncsBleManager(
 ) {
     interface Callbacks {
         fun onStatusChanged(status: BleConnectionStatus, detail: String, deviceName: String?)
+        fun onWatchBluetoothStateChanged(enabled: Boolean)
         fun onDeviceBondedAddress(address: String)
         fun onAppDisplayNameResolved(appId: String, displayName: String)
         fun onNotificationReady(
@@ -63,6 +70,8 @@ class AncsBleManager(
             meta: NotificationMeta,
         )
         fun onNotificationRemoved(uid: Int)
+        fun onIphoneBatteryChanged(percent: Int?)
+        fun onMediaStateChanged(media: AmsMediaState)
         fun getLastDeviceAddress(): String?
         fun lookupCachedAppName(appId: String): String?
     }
@@ -80,7 +89,7 @@ class AncsBleManager(
 
     private val deduplicator = NotificationDeduplicator(maxEntries = 256)
     private val runtimeAppNameCache = ConcurrentHashMap<String, String>()
-    private val notifMetaByUid = ConcurrentHashMap<Int, NotificationMeta>()
+    private val notifMetaByUid = HashMap<Int, NotificationMeta>()
     private val heldByAppId = HashMap<String, MutableList<PendingNotification>>()
     private val pendingUids = ArrayDeque<ByteArray>()
     private val pendingAppIds = ArrayDeque<String>()
@@ -94,27 +103,28 @@ class AncsBleManager(
     private var advertisingStarting = false
     private var ancsSubscribed = false
     private var ancsSubscribing = false
+    private var extrasSubscribed = false
     private var retrySubscribeCount = 0
     private var reconnectAttempt = 0
     private var isConnected = false
+    private var mediaState = AmsMediaState()
+    private var pendingTruncatedAttr: Pair<Int, Int>? = null
+    private val pendingTruncatedQueue = ArrayDeque<Pair<Int, Int>>()
 
-    // ---- Hàng đợi thao tác GATT tuần tự (non-blocking) ----
+    // ---- Hàng đợi thao tác GATT tuần tự (chạy trên mainHandler) ----
     private val ops = ArrayDeque<() -> Boolean>()
     private var busy = false
 
-    @Synchronized
     private fun enqueue(op: () -> Boolean) {
         ops.addLast(op)
         if (!busy) nextOp()
     }
 
-    @Synchronized
     private fun clearOps() {
         ops.clear()
         busy = false
     }
 
-    @Synchronized
     private fun nextOp() {
         val op = if (ops.isNotEmpty()) ops.removeFirst() else null
         if (op == null) {
@@ -151,7 +161,7 @@ class AncsBleManager(
 
     private val subscribeWatchdog = Runnable {
         val g = gatt
-        if (g != null && g.device.bondState == BluetoothDevice.BOND_BONDED && !ancsSubscribed) {
+        if (g != null && safeBondState(g.device) == BluetoothDevice.BOND_BONDED && !ancsSubscribed) {
             val svc = g.getService(AncsUuids.ANCS_SERVICE)
             if (svc != null && retrySubscribeCount < MAX_SUBSCRIBE_RETRIES) {
                 retrySubscribeCount++
@@ -168,9 +178,9 @@ class AncsBleManager(
         val bt = adapter ?: return@Runnable
         if (!bt.isEnabled || isConnected) return@Runnable
         val dev = targetDevice ?: findSavedBondedIphone(bt)
-        if (dev != null && dev.bondState == BluetoothDevice.BOND_BONDED) {
+        if (dev != null && safeBondState(dev) == BluetoothDevice.BOND_BONDED) {
             if (gatt == null) {
-                log("Reconnect (autoConnect=true, backoff #${reconnectAttempt}) tới ${dev.name ?: dev.address}")
+                log("Reconnect (autoConnect=true, backoff #$reconnectAttempt) tới ${safeName(dev) ?: dev.address}")
                 targetDevice = dev
                 connectClient(dev, autoConnect = true)
             }
@@ -187,13 +197,15 @@ class AncsBleManager(
                         BluetoothAdapter.STATE_OFF,
                         BluetoothAdapter.STATE_TURNING_OFF,
                         -> {
-                            log("Bluetooth tắt -> tạm dừng ANCS")
+                            callbacks.onWatchBluetoothStateChanged(false)
+                            log("Bluetooth tắt -> tạm dừng ANCS/BAS/AMS")
                             stopBluetoothStack()
                             emitStatus(BleConnectionStatus.BLUETOOTH_OFF, "Bluetooth đang tắt, chờ bật lại")
                         }
 
                         BluetoothAdapter.STATE_ON -> {
-                            log("Bluetooth bật lại -> khởi động lại ANCS")
+                            callbacks.onWatchBluetoothStateChanged(true)
+                            log("Bluetooth bật lại -> khởi động lại ANCS/BAS/AMS")
                             reconnectAttempt = 0
                             mainHandler.postDelayed({
                                 if (started) startBluetoothStack()
@@ -203,10 +215,7 @@ class AncsBleManager(
                 }
 
                 BluetoothDevice.ACTION_BOND_STATE_CHANGED -> {
-                    val dev = intent.getParcelableExtra(
-                        BluetoothDevice.EXTRA_DEVICE,
-                        BluetoothDevice::class.java,
-                    ) ?: return
+                    val dev = getParcelableDevice(intent) ?: return
                     val state = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, -1)
                     val prevState = intent.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, -1)
                     log("Bond: ${dev.address} ($prevState -> $state)")
@@ -215,7 +224,7 @@ class AncsBleManager(
                             emitStatus(
                                 BleConnectionStatus.BONDING,
                                 "Hãy bấm Ghép đôi trên iPhone và đồng hồ",
-                                dev.name,
+                                safeName(dev),
                             )
                         }
 
@@ -223,7 +232,7 @@ class AncsBleManager(
                             emitStatus(
                                 BleConnectionStatus.SUBSCRIBING,
                                 "Đã ghép đôi, đang đăng ký ANCS...",
-                                dev.name,
+                                safeName(dev),
                             )
                             targetDevice = dev
                             retrySubscribeCount = 0
@@ -233,6 +242,7 @@ class AncsBleManager(
                             ancsSubscribing = false
                             clearOps()
                             mainHandler.postDelayed({
+                                if (!started) return@postDelayed
                                 val curGatt = gatt
                                 if (curGatt != null) {
                                     val svc = curGatt.getService(AncsUuids.ANCS_SERVICE)
@@ -252,7 +262,7 @@ class AncsBleManager(
                                 emitStatus(
                                     BleConnectionStatus.DISCONNECTED,
                                     "Ghép đôi thất bại. Quên thiết bị trên iPhone rồi thử lại.",
-                                    dev.name,
+                                    safeName(dev),
                                 )
                             }
                         }
@@ -272,13 +282,40 @@ class AncsBleManager(
             addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
         }
-        context.registerReceiver(btReceiver, filter, Context.RECEIVER_EXPORTED)
+        registerReceiverCompat(btReceiver, filter)
 
-        if (adapter?.isEnabled == true) {
+        val btEnabled = adapter?.isEnabled == true
+        callbacks.onWatchBluetoothStateChanged(btEnabled)
+        if (btEnabled) {
             startBluetoothStack()
         } else {
             emitStatus(BleConnectionStatus.BLUETOOTH_OFF, "Bluetooth đang tắt, sẽ tự kết nối khi bật")
         }
+    }
+
+    /**
+     * Gửi lệnh điều khiển Media (Play/Pause/Next/Prev/Volume) qua chung phiên GATT của ANCS.
+     */
+    fun sendMediaCommand(commandId: Byte): Boolean {
+        val g = gatt ?: return false
+        if (!isConnected) return false
+        val remoteCmd = g.getService(AncsUuids.AMS_SERVICE)
+            ?.getCharacteristic(AncsUuids.AMS_REMOTE_COMMAND)
+            ?: run {
+                log("AMS Remote Command chưa sẵn sàng")
+                return false
+            }
+        enqueue {
+            val ok = writeCharacteristicCompat(
+                g,
+                remoteCmd,
+                byteArrayOf(commandId),
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
+            )
+            log("AMS cmd=${commandId.toInt() and 0xFF} -> $ok")
+            ok
+        }
+        return true
     }
 
     fun ensureActive() {
@@ -315,9 +352,14 @@ class AncsBleManager(
 
     private fun startBluetoothStack() {
         val bm = bluetoothManager ?: return
-        if (gattServer == null) {
-            // Chỉ mở GATT Server để lắng nghe iPhone kết nối vào; không thêm dịch vụ ANCS giả.
-            gattServer = bm.openGattServer(context, serverCallback)
+        try {
+            if (gattServer == null) {
+                // Chỉ mở GATT Server để lắng nghe iPhone kết nối vào; không thêm dịch vụ ANCS giả.
+                gattServer = bm.openGattServer(context, serverCallback)
+            }
+        } catch (e: SecurityException) {
+            emitStatus(BleConnectionStatus.DISCONNECTED, "Thiếu quyền Bluetooth: ${e.message}")
+            return
         }
         startAdvertising(forceRestart = false)
         tryAttachConnectedIphone()
@@ -335,18 +377,35 @@ class AncsBleManager(
         isConnected = false
         ancsSubscribed = false
         ancsSubscribing = false
+        extrasSubscribed = false
         clearOps()
-        pendingUids.clear()
-        pendingAppIds.clear()
-        heldByAppId.clear()
-        notifMetaByUid.clear()
-        requestKind = RequestKind.NONE
-        currentAppIdReq = null
-        dataBuffer.reset()
+        clearPendingQueues()
+        callbacks.onIphoneBatteryChanged(null)
+        resetMediaState()
         runCatching { gatt?.close() }
         gatt = null
         runCatching { gattServer?.close() }
         gattServer = null
+    }
+
+    private fun resetMediaState() {
+        mediaState = AmsMediaState()
+        pendingTruncatedAttr = null
+        pendingTruncatedQueue.clear()
+        callbacks.onMediaStateChanged(mediaState)
+    }
+
+    private fun clearPendingQueues() {
+        pendingUids.clear()
+        pendingAppIds.clear()
+        requestedAppIds.clear()
+        heldByAppId.clear()
+        notifMetaByUid.clear()
+        pendingTruncatedAttr = null
+        pendingTruncatedQueue.clear()
+        requestKind = RequestKind.NONE
+        currentAppIdReq = null
+        dataBuffer.reset()
     }
 
     private fun scheduleReconnect() {
@@ -360,21 +419,26 @@ class AncsBleManager(
 
     private fun findSavedBondedIphone(bt: BluetoothAdapter): BluetoothDevice? {
         val lastAddr = callbacks.getLastDeviceAddress() ?: return null
-        return bt.bondedDevices.firstOrNull { it.address.equals(lastAddr, ignoreCase = true) }
+        return runCatching {
+            bt.bondedDevices.firstOrNull { it.address.equals(lastAddr, ignoreCase = true) }
+        }.getOrNull()
     }
 
     private fun tryAttachConnectedIphone() {
         val bm = bluetoothManager ?: return
-        val connected = bm.getConnectedDevices(BluetoothProfile.GATT) +
-            bm.getConnectedDevices(BluetoothProfile.GATT_SERVER)
-        val dev = connected.firstOrNull { it.bondState == BluetoothDevice.BOND_BONDED }
+        val connected = runCatching {
+            bm.getConnectedDevices(BluetoothProfile.GATT) +
+                bm.getConnectedDevices(BluetoothProfile.GATT_SERVER)
+        }.getOrDefault(emptyList())
+
+        val dev = connected.firstOrNull { safeBondState(it) == BluetoothDevice.BOND_BONDED }
             ?: connected.firstOrNull()
             ?: adapter?.let { findSavedBondedIphone(it) }
 
         if (dev != null) {
             val isAlreadyConnected = connected.any { it.address == dev.address }
-            val useAutoConnect = dev.bondState == BluetoothDevice.BOND_BONDED && !isAlreadyConnected
-            log("Gắn iPhone ${dev.name ?: dev.address} (bond=${dev.bondState}, autoConnect=$useAutoConnect)")
+            val useAutoConnect = safeBondState(dev) == BluetoothDevice.BOND_BONDED && !isAlreadyConnected
+            log("Gắn iPhone ${safeName(dev) ?: dev.address} (bond=${safeBondState(dev)}, autoConnect=$useAutoConnect)")
             targetDevice = dev
             connectClient(dev, autoConnect = useAutoConnect)
         } else {
@@ -399,7 +463,13 @@ class AncsBleManager(
             .build()
         val data = AdvertiseData.Builder()
             .setIncludeDeviceName(false)
-            .addServiceSolicitationUuid(ParcelUuid(AncsUuids.ANCS_SERVICE))
+            .apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    addServiceSolicitationUuid(ParcelUuid(AncsUuids.ANCS_SERVICE))
+                } else {
+                    log("API 30: bỏ qua Service Solicitation UUID (chỉ hỗ trợ từ API 31+)")
+                }
+            }
             .build()
         val scanResponse = AdvertiseData.Builder()
             .setIncludeDeviceName(true)
@@ -410,32 +480,41 @@ class AncsBleManager(
             isAdvertising = false
         }
         advertisingStarting = true
-        adv.startAdvertising(settings, data, scanResponse, advertiseCallback)
+        try {
+            adv.startAdvertising(settings, data, scanResponse, advertiseCallback)
+        } catch (e: SecurityException) {
+            advertisingStarting = false
+            emitStatus(BleConnectionStatus.DISCONNECTED, "Thiếu quyền quảng bá BLE: ${e.message}")
+        }
     }
 
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
-            advertisingStarting = false
-            isAdvertising = true
-            if (!isConnected) {
-                val name = adapter?.name ?: "Watch"
-                emitStatus(
-                    BleConnectionStatus.WAITING,
-                    "Mở Bluetooth iPhone bấm $name",
-                )
+            mainHandler.post {
+                advertisingStarting = false
+                isAdvertising = true
+                if (!isConnected) {
+                    val name = runCatching { adapter?.name }.getOrNull() ?: "Watch"
+                    emitStatus(
+                        BleConnectionStatus.WAITING,
+                        "Mở Bluetooth iPhone bấm $name",
+                    )
+                }
             }
         }
 
         override fun onStartFailure(errorCode: Int) {
-            advertisingStarting = false
-            if (errorCode == ADVERTISE_FAILED_ALREADY_STARTED) {
-                isAdvertising = true
-                return
-            }
-            isAdvertising = false
-            log("Advertising lỗi: $errorCode")
-            if (!isConnected) {
-                emitStatus(BleConnectionStatus.WAITING, "Advertising lỗi mã $errorCode")
+            mainHandler.post {
+                advertisingStarting = false
+                if (errorCode == ADVERTISE_FAILED_ALREADY_STARTED) {
+                    isAdvertising = true
+                    return@post
+                }
+                isAdvertising = false
+                log("Advertising lỗi: $errorCode")
+                if (!isConnected) {
+                    emitStatus(BleConnectionStatus.WAITING, "Advertising lỗi mã $errorCode")
+                }
             }
         }
     }
@@ -443,17 +522,19 @@ class AncsBleManager(
     // ---------------- GATT Server ----------------
     private val serverCallback = object : BluetoothGattServerCallback() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                log("iPhone kết nối GATT Server: ${device.address} (bond=${device.bondState})")
-                targetDevice = device
-                mainHandler.postDelayed({
-                    if (!started) return@postDelayed
-                    if (gatt == null || gatt?.device?.address != device.address) {
-                        connectClient(device, autoConnect = false)
-                    }
-                }, 300L)
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                log("iPhone ngắt GATT Server (status=$status)")
+            mainHandler.post {
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    log("iPhone kết nối GATT Server: ${device.address} (bond=${safeBondState(device)})")
+                    targetDevice = device
+                    mainHandler.postDelayed({
+                        if (!started) return@postDelayed
+                        if (gatt == null || gatt?.device?.address != device.address) {
+                            connectClient(device, autoConnect = false)
+                        }
+                    }, 300L)
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    log("iPhone ngắt GATT Server (status=$status)")
+                }
             }
         }
     }
@@ -464,7 +545,7 @@ class AncsBleManager(
         emitStatus(
             BleConnectionStatus.CONNECTING,
             if (autoConnect) "Đang tự kết nối lại..." else "Đang kết nối ANCS...",
-            device.name,
+            safeName(device),
         )
         runCatching { gatt?.close() }
         gatt = null
@@ -473,10 +554,14 @@ class AncsBleManager(
         ancsSubscribed = false
         ancsSubscribing = false
         retrySubscribeCount = 0
-        // Overload 4 tham số bị đánh dấu deprecated từ API 37 (thay bằng BluetoothGattConnectionSettings),
-        // nhưng bắt buộc để hỗ trợ Android 13/14/15/16 (minSdk = 33).
-        @Suppress("DEPRECATION")
-        gatt = device.connectGatt(context, autoConnect, clientCallback, BluetoothDevice.TRANSPORT_LE)
+        try {
+            // Overload 4 tham số bị đánh dấu deprecated từ API 37 (thay bằng BluetoothGattConnectionSettings),
+            // nhưng bắt buộc để hỗ trợ Android 11/12/13/14/15/16 (minSdk = 30).
+            @Suppress("DEPRECATION")
+            gatt = device.connectGatt(context, autoConnect, clientCallback, BluetoothDevice.TRANSPORT_LE)
+        } catch (e: SecurityException) {
+            emitStatus(BleConnectionStatus.DISCONNECTED, "Thiếu quyền BLUETOOTH_CONNECT: ${e.message}")
+        }
     }
 
     private fun createBondLe(device: BluetoothDevice): Boolean {
@@ -487,7 +572,7 @@ class AncsBleManager(
             ok
         } catch (e: Exception) {
             log("createBond(LE) lỗi: ${e.message}, fallback createBond()")
-            device.createBond()
+            runCatching { device.createBond() }.getOrDefault(false)
         }
     }
 
@@ -507,9 +592,9 @@ class AncsBleManager(
             return
         }
 
-        // Lưu ý theo đặc tả Apple ANCS:
+        // Theo đặc tả Apple ANCS:
         // - Data Source & Notification Source có CCCD để bật notify.
-        // - Control Point chỉ hỗ trợ WRITE (không có CCCD); đã xác minh tồn tại & quyền ghi ở đây.
+        // - Control Point chỉ hỗ trợ WRITE (không có CCCD); đã xác minh tồn tại & quyền ghi tại đây.
         val cpWritable = (controlPoint.properties and
             (BluetoothGattCharacteristic.PROPERTY_WRITE or
                 BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE)) != 0
@@ -521,93 +606,158 @@ class AncsBleManager(
         emitStatus(
             BleConnectionStatus.SUBSCRIBING,
             "Đang đăng ký Data Source & Notification Source...",
-            g.device.name,
+            safeName(g.device),
         )
         mainHandler.removeCallbacks(subscribeWatchdog)
         mainHandler.postDelayed(subscribeWatchdog, SUBSCRIBE_WATCHDOG_MS)
 
         // Thứ tự chuẩn Apple ANCS: Data Source TRƯỚC, Notification Source SAU.
+        // BAS & AMS được xếp hàng tiếp theo SAU khi ANCS hoàn tất để không xung đột ghép đôi SMP.
         enableNotify(g, dataChar)
         enableNotify(g, notifChar)
     }
 
+    /**
+     * Đăng ký Apple Battery Service (BAS) và Apple Media Service (AMS) ngay trên cùng 1 phiên GATT.
+     */
+    private fun subscribeBatteryAndMedia(g: BluetoothGatt) {
+        if (extrasSubscribed) return
+        extrasSubscribed = true
+
+        // 1. Battery Service (BAS): đọc lần đầu + bật notify % pin iPhone
+        val batteryChar = g.getService(AncsUuids.BATTERY_SERVICE)
+            ?.getCharacteristic(AncsUuids.BATTERY_LEVEL)
+        if (batteryChar != null) {
+            enqueue {
+                val ok = runCatching { g.readCharacteristic(batteryChar) }.getOrDefault(false)
+                log("BAS đọc % pin -> $ok")
+                ok
+            }
+            if ((batteryChar.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
+                enableNotify(g, batteryChar)
+            }
+        } else {
+            log("Chưa thấy Battery Service (0x180F)")
+        }
+
+        // 2. Apple Media Service (AMS): bật notify Entity Update + đăng ký Player & Track
+        val amsService = g.getService(AncsUuids.AMS_SERVICE)
+        val entityUpdate = amsService?.getCharacteristic(AncsUuids.AMS_ENTITY_UPDATE)
+        if (entityUpdate != null) {
+            enableNotify(g, entityUpdate)
+            enqueue {
+                writeCharacteristicCompat(
+                    g,
+                    entityUpdate,
+                    AmsParser.buildRegisterPlayerAttributesCommand(),
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
+                )
+            }
+            enqueue {
+                writeCharacteristicCompat(
+                    g,
+                    entityUpdate,
+                    AmsParser.buildRegisterTrackAttributesCommand(),
+                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
+                )
+            }
+            mediaState = mediaState.copy(available = true)
+            callbacks.onMediaStateChanged(mediaState)
+            log("Đã xếp hàng đăng ký AMS")
+        } else {
+            log("Chưa thấy Apple Media Service (AMS)")
+        }
+    }
+
     private val clientCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
-            if (newState == BluetoothProfile.STATE_CONNECTED) {
-                isConnected = true
-                reconnectAttempt = 0
-                mainHandler.removeCallbacks(reconnectRunnable)
-                log("GATT Client đã kết nối (status=$status)")
-                mainHandler.postDelayed({
-                    if (gatt == g) g.discoverServices()
-                }, 600L)
-            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
-                log("GATT Client ngắt kết nối (status=$status)")
-                isConnected = false
-                g.close()
-                if (gatt == g) gatt = null
-                clearOps()
-                ancsSubscribed = false
-                ancsSubscribing = false
-                mainHandler.removeCallbacks(subscribeWatchdog)
-                mainHandler.post {
-                    finishRequest()
-                    pendingUids.clear()
-                    pendingAppIds.clear()
-                    heldByAppId.clear()
-                    notifMetaByUid.clear()
+            mainHandler.post {
+                if (gatt != null && gatt !== g) {
+                    runCatching { g.close() }
+                    return@post
+                }
+                if (newState == BluetoothProfile.STATE_CONNECTED) {
+                    isConnected = true
+                    reconnectAttempt = 0
+                    mainHandler.removeCallbacks(reconnectRunnable)
+                    log("GATT Client đã kết nối (status=$status)")
+                    mainHandler.postDelayed({
+                        if (gatt === g) runCatching { g.discoverServices() }
+                    }, 600L)
+                } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                    log("GATT Client ngắt kết nối (status=$status)")
+                    isConnected = false
+                    runCatching { g.close() }
+                    if (gatt === g) gatt = null
+                    clearOps()
+                    ancsSubscribed = false
+                    ancsSubscribing = false
+                    extrasSubscribed = false
+                    callbacks.onIphoneBatteryChanged(null)
+                    resetMediaState()
+                    mainHandler.removeCallbacks(subscribeWatchdog)
+                    mainHandler.removeCallbacks(dataTimeout)
+                    clearPendingQueues()
                     if (started && adapter?.isEnabled == true) {
                         startAdvertising(forceRestart = true)
                         scheduleReconnect()
                     }
+                    emitStatus(
+                        BleConnectionStatus.DISCONNECTED,
+                        "Mất kết nối (status=$status), đang thử lại...",
+                        safeName(g.device),
+                    )
                 }
-                emitStatus(
-                    BleConnectionStatus.DISCONNECTED,
-                    "Mất kết nối (status=$status), đang thử lại...",
-                    g.device.name,
-                )
             }
         }
 
         override fun onServiceChanged(g: BluetoothGatt) {
-            log("iPhone thay đổi dịch vụ GATT -> khám phá lại")
-            ancsSubscribed = false
-            ancsSubscribing = false
-            mainHandler.postDelayed({
-                if (gatt == g) g.discoverServices()
-            }, 300L)
+            mainHandler.post {
+                if (gatt !== g) return@post
+                log("iPhone thay đổi dịch vụ GATT -> khám phá lại")
+                ancsSubscribed = false
+                ancsSubscribing = false
+                extrasSubscribed = false
+                clearOps()
+                mainHandler.postDelayed({
+                    if (gatt === g) runCatching { g.discoverServices() }
+                }, 300L)
+            }
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
-            log("Services ($status): ${g.services.joinToString { it.uuid.toString().take(8) }}")
-            val svc = g.getService(AncsUuids.ANCS_SERVICE)
-            if (svc == null) {
-                if (g.device.bondState != BluetoothDevice.BOND_BONDED) {
-                    log("Chưa thấy ANCS & chưa bond -> gọi createBond(LE)")
-                    createBondLe(g.device)
+            mainHandler.post {
+                if (gatt !== g) return@post
+                log("Services ($status): ${g.services.joinToString { it.uuid.toString().take(8) }}")
+                val svc = g.getService(AncsUuids.ANCS_SERVICE)
+                if (svc == null) {
+                    if (safeBondState(g.device) != BluetoothDevice.BOND_BONDED) {
+                        log("Chưa thấy ANCS & chưa bond -> gọi createBond(LE)")
+                        createBondLe(g.device)
+                        emitStatus(
+                            BleConnectionStatus.BONDING,
+                            "Kiểm tra popup Ghép đôi trên iPhone & đồng hồ",
+                            safeName(g.device),
+                        )
+                    } else {
+                        emitStatus(
+                            BleConnectionStatus.DISCONNECTED,
+                            "Bật 'Chia sẻ thông báo hệ thống' trên iPhone",
+                            safeName(g.device),
+                        )
+                    }
+                    return@post
+                }
+                if (safeBondState(g.device) == BluetoothDevice.BOND_BONDING) {
                     emitStatus(
                         BleConnectionStatus.BONDING,
-                        "Kiểm tra popup Ghép đôi trên iPhone & đồng hồ",
-                        g.device.name,
+                        "Đang ghép đôi... Kiểm tra popup trên hai thiết bị",
+                        safeName(g.device),
                     )
-                } else {
-                    emitStatus(
-                        BleConnectionStatus.DISCONNECTED,
-                        "Bật 'Chia sẻ thông báo hệ thống' trên iPhone",
-                        g.device.name,
-                    )
+                    return@post
                 }
-                return
+                subscribeAncs(g, svc)
             }
-            if (g.device.bondState == BluetoothDevice.BOND_BONDING) {
-                emitStatus(
-                    BleConnectionStatus.BONDING,
-                    "Đang ghép đôi... Kiểm tra popup trên hai thiết bị",
-                    g.device.name,
-                )
-                return
-            }
-            subscribeAncs(g, svc)
         }
 
         override fun onDescriptorWrite(
@@ -615,71 +765,76 @@ class AncsBleManager(
             descriptor: BluetoothGattDescriptor,
             status: Int,
         ) {
-            val shortUuid = descriptor.characteristic.uuid.toString().take(8)
-            log("CCCD $shortUuid -> status=$status")
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                if (descriptor.characteristic.uuid == AncsUuids.NOTIFICATION_SOURCE) {
-                    mainHandler.removeCallbacks(subscribeWatchdog)
-                    ancsSubscribing = false
-                    ancsSubscribed = true
-                    retrySubscribeCount = 0
-                    reconnectAttempt = 0
-                    callbacks.onDeviceBondedAddress(g.device.address)
-                    emitStatus(
-                        BleConnectionStatus.CONNECTED,
-                        "Sẵn sàng nhận thông báo iPhone",
-                        g.device.name ?: "iPhone",
-                    )
+            mainHandler.post {
+                if (gatt !== g) return@post
+                val shortUuid = descriptor.characteristic.uuid.toString().take(8)
+                log("CCCD $shortUuid -> status=$status")
+                if (status == BluetoothGatt.GATT_SUCCESS) {
+                    if (descriptor.characteristic.uuid == AncsUuids.NOTIFICATION_SOURCE) {
+                        mainHandler.removeCallbacks(subscribeWatchdog)
+                        ancsSubscribing = false
+                        ancsSubscribed = true
+                        retrySubscribeCount = 0
+                        reconnectAttempt = 0
+                        callbacks.onDeviceBondedAddress(g.device.address)
+                        emitStatus(
+                            BleConnectionStatus.CONNECTED,
+                            "Sẵn sàng nhận thông báo iPhone",
+                            safeName(g.device) ?: "iPhone",
+                        )
+                        // Mở rộng sang BAS & AMS sau khi ANCS CCCD đã được mã hóa & chấp thuận.
+                        subscribeBatteryAndMedia(g)
+                    }
+                    nextOp()
+                    return@post
                 }
-                nextOp()
-                return
-            }
 
-            mainHandler.removeCallbacks(subscribeWatchdog)
-            ancsSubscribing = false
-            ancsSubscribed = false
-            clearOps()
+                mainHandler.removeCallbacks(subscribeWatchdog)
+                ancsSubscribing = false
+                ancsSubscribed = false
+                clearOps()
 
-            if (status == BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION ||
-                status == BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION ||
-                status == BluetoothGatt.GATT_INSUFFICIENT_AUTHORIZATION
-            ) {
-                when (g.device.bondState) {
-                    BluetoothDevice.BOND_NONE -> {
-                        emitStatus(
-                            BleConnectionStatus.BONDING,
-                            "iOS yêu cầu xác thực, chờ popup...",
-                            g.device.name,
-                        )
-                        mainHandler.postDelayed({
-                            if (gatt == g && g.device.bondState == BluetoothDevice.BOND_NONE) {
-                                createBondLe(g.device)
-                            }
-                        }, 1500L)
-                    }
-
-                    BluetoothDevice.BOND_BONDING -> {
-                        emitStatus(
-                            BleConnectionStatus.BONDING,
-                            "Đang ghép đôi...",
-                            g.device.name,
-                        )
-                    }
-
-                    BluetoothDevice.BOND_BONDED -> {
-                        if (retrySubscribeCount < 2) {
-                            retrySubscribeCount++
-                            log("Thử đăng ký ANCS lại lần $retrySubscribeCount sau 1.5s")
-                            mainHandler.postDelayed({
-                                val svc = g.getService(AncsUuids.ANCS_SERVICE)
-                                if (gatt == g && svc != null) subscribeAncs(g, svc)
-                            }, 1500L)
-                        } else {
+                if (status == BluetoothGatt.GATT_INSUFFICIENT_AUTHENTICATION ||
+                    status == BluetoothGatt.GATT_INSUFFICIENT_ENCRYPTION ||
+                    status == BluetoothGatt.GATT_INSUFFICIENT_AUTHORIZATION
+                ) {
+                    when (safeBondState(g.device)) {
+                        BluetoothDevice.BOND_NONE -> {
                             emitStatus(
-                                BleConnectionStatus.DISCONNECTED,
-                                "Lỗi mã hóa ($status). Quên Watch trên iPhone và ghép lại.",
-                                g.device.name,
+                                BleConnectionStatus.BONDING,
+                                "iOS yêu cầu xác thực, chờ popup...",
+                                safeName(g.device),
                             )
+                            mainHandler.postDelayed({
+                                if (gatt === g && safeBondState(g.device) == BluetoothDevice.BOND_NONE) {
+                                    createBondLe(g.device)
+                                }
+                            }, 1500L)
+                        }
+
+                        BluetoothDevice.BOND_BONDING -> {
+                            emitStatus(
+                                BleConnectionStatus.BONDING,
+                                "Đang ghép đôi...",
+                                safeName(g.device),
+                            )
+                        }
+
+                        BluetoothDevice.BOND_BONDED -> {
+                            if (retrySubscribeCount < 2) {
+                                retrySubscribeCount++
+                                log("Thử đăng ký ANCS lại lần $retrySubscribeCount sau 1.5s")
+                                mainHandler.postDelayed({
+                                    val svc = g.getService(AncsUuids.ANCS_SERVICE)
+                                    if (gatt === g && svc != null) subscribeAncs(g, svc)
+                                }, 1500L)
+                            } else {
+                                emitStatus(
+                                    BleConnectionStatus.DISCONNECTED,
+                                    "Lỗi mã hóa ($status). Quên Watch trên iPhone và ghép lại.",
+                                    safeName(g.device),
+                                )
+                            }
                         }
                     }
                 }
@@ -691,29 +846,179 @@ class AncsBleManager(
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
-            if (status != BluetoothGatt.GATT_SUCCESS) {
-                Log.w(TAG, "Control Point write failed status=$status")
-                log("Lỗi ghi Control Point status=$status")
-                if (requestKind == RequestKind.APP_ATTRS) {
-                    currentAppIdReq?.let {
-                        flushHeldNotifications(it, KnownIosApps.formatFallback(it))
+            mainHandler.post {
+                if (gatt !== g) return@post
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    if (characteristic.uuid == AncsUuids.CONTROL_POINT) {
+                        Log.w(TAG, "Control Point write failed status=$status")
+                        log("Lỗi ghi Control Point status=$status")
+                        if (requestKind == RequestKind.APP_ATTRS) {
+                            currentAppIdReq?.let {
+                                flushHeldNotifications(it, KnownIosApps.formatFallback(it))
+                            }
+                        }
+                        finishRequest()
+                    } else {
+                        val shortUuid = characteristic.uuid.toString().take(8)
+                        log("Lỗi ghi $shortUuid status=$status")
+                        if (characteristic.uuid == AncsUuids.AMS_ENTITY_ATTRIBUTE) {
+                            pendingTruncatedAttr = null
+                            drainNextTruncatedAmsAttr()
+                        }
                     }
                 }
-                finishRequest()
+                nextOp()
             }
-            nextOp()
         }
 
+        // API 33+ (Android 13/14/15/16/17)
+        override fun onCharacteristicRead(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            value: ByteArray,
+            status: Int,
+        ) {
+            val copy = value.copyOf()
+            val uuid = characteristic.uuid
+            mainHandler.post {
+                if (gatt !== g) return@post
+                handleCharacteristicRead(uuid, copy, status)
+                nextOp()
+            }
+        }
+
+        // API 30-32 (Wear OS 3.0 / Android 11-12)
+        @Deprecated("Dùng overload 4 tham số trên API 33+")
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicRead(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+            status: Int,
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
+            val copy = characteristic.value?.copyOf() ?: ByteArray(0)
+            val uuid = characteristic.uuid
+            mainHandler.post {
+                if (gatt !== g) return@post
+                handleCharacteristicRead(uuid, copy, status)
+                nextOp()
+            }
+        }
+
+        // API 33+ (Android 13/14/15/16/17)
         override fun onCharacteristicChanged(
             g: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
             val copy = value.copyOf()
-            when (characteristic.uuid) {
-                AncsUuids.NOTIFICATION_SOURCE -> mainHandler.post { handleNotificationSource(g, copy) }
-                AncsUuids.DATA_SOURCE -> mainHandler.post { handleDataSource(copy) }
+            val uuid = characteristic.uuid
+            mainHandler.post {
+                if (gatt !== g) return@post
+                dispatchCharacteristicChanged(g, uuid, copy)
             }
+        }
+
+        // API 30-32 (Wear OS 3.0 / Android 11-12)
+        @Deprecated("Dùng overload 3 tham số trên API 33+")
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicChanged(
+            g: BluetoothGatt,
+            characteristic: BluetoothGattCharacteristic,
+        ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) return
+            val copy = characteristic.value?.copyOf() ?: return
+            val uuid = characteristic.uuid
+            mainHandler.post {
+                if (gatt !== g) return@post
+                dispatchCharacteristicChanged(g, uuid, copy)
+            }
+        }
+    }
+
+    private fun handleCharacteristicRead(uuid: java.util.UUID, data: ByteArray, status: Int) {
+        if (status != BluetoothGatt.GATT_SUCCESS) {
+            if (uuid == AncsUuids.AMS_ENTITY_ATTRIBUTE) {
+                pendingTruncatedAttr = null
+                drainNextTruncatedAmsAttr()
+            }
+            return
+        }
+        when (uuid) {
+            AncsUuids.BATTERY_LEVEL -> {
+                AmsParser.parseBatteryLevel(data)?.let { level ->
+                    log("Pin iPhone: $level%")
+                    callbacks.onIphoneBatteryChanged(level)
+                }
+            }
+
+            AncsUuids.AMS_ENTITY_ATTRIBUTE -> {
+                val target = pendingTruncatedAttr
+                pendingTruncatedAttr = null
+                if (target != null) {
+                    val fullValue = String(data, Charsets.UTF_8)
+                    val update = AmsEntityUpdate(
+                        entityId = target.first,
+                        attributeId = target.second,
+                        flags = 0,
+                        value = fullValue,
+                    )
+                    mediaState = AmsParser.applyEntityUpdate(mediaState, update)
+                    callbacks.onMediaStateChanged(mediaState)
+                }
+                drainNextTruncatedAmsAttr()
+            }
+        }
+    }
+
+    private fun dispatchCharacteristicChanged(g: BluetoothGatt, uuid: java.util.UUID, data: ByteArray) {
+        when (uuid) {
+            AncsUuids.NOTIFICATION_SOURCE -> handleNotificationSource(g, data)
+            AncsUuids.DATA_SOURCE -> handleDataSource(data)
+            AncsUuids.BATTERY_LEVEL -> {
+                AmsParser.parseBatteryLevel(data)?.let { level ->
+                    callbacks.onIphoneBatteryChanged(level)
+                }
+            }
+
+            AncsUuids.AMS_ENTITY_UPDATE -> {
+                val update = AmsParser.parseEntityUpdate(data) ?: return
+                mediaState = AmsParser.applyEntityUpdate(mediaState, update)
+                callbacks.onMediaStateChanged(mediaState)
+                if (update.isTruncated &&
+                    (update.entityId == AmsParser.ENTITY_TRACK &&
+                        (update.attributeId == AmsParser.TRACK_ATTR_TITLE ||
+                            update.attributeId == AmsParser.TRACK_ATTR_ARTIST))
+                ) {
+                    val key = update.entityId to update.attributeId
+                    if (pendingTruncatedAttr != key && !pendingTruncatedQueue.contains(key)) {
+                        pendingTruncatedQueue.addLast(key)
+                        drainNextTruncatedAmsAttr()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun drainNextTruncatedAmsAttr() {
+        if (pendingTruncatedAttr != null) return
+        val g = gatt ?: return
+        if (!isConnected) return
+        val next = if (pendingTruncatedQueue.isNotEmpty()) pendingTruncatedQueue.removeFirst() else return
+        val entityAttr = g.getService(AncsUuids.AMS_SERVICE)
+            ?.getCharacteristic(AncsUuids.AMS_ENTITY_ATTRIBUTE)
+            ?: return
+        pendingTruncatedAttr = next
+        enqueue {
+            writeCharacteristicCompat(
+                g,
+                entityAttr,
+                AmsParser.buildGetEntityAttributeCommand(next.first, next.second),
+                BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
+            )
+        }
+        enqueue {
+            runCatching { g.readCharacteristic(entityAttr) }.getOrDefault(false)
         }
     }
 
@@ -726,10 +1031,11 @@ class AncsBleManager(
                 log("Thiếu CCCD cho $shortUuid")
                 return@enqueue false
             }
-            val ok = g.writeDescriptor(
+            val ok = writeDescriptorCompat(
+                g,
                 descriptor,
                 BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE,
-            ) == BluetoothStatusCodes.SUCCESS
+            )
             log("Gửi CCCD $shortUuid -> $ok")
             ok
         }
@@ -754,6 +1060,8 @@ class AncsBleManager(
             AncsNotificationEvent.EVENT_REMOVED -> {
                 notifMetaByUid.remove(event.uid)
                 deduplicator.markRemoved(event.uid)
+                pendingUids.removeIf { AncsParser.readLeInt(it, 0) == event.uid }
+                heldByAppId.values.forEach { list -> list.removeAll { it.details.uid == event.uid } }
                 callbacks.onNotificationRemoved(event.uid)
             }
         }
@@ -790,11 +1098,12 @@ class AncsBleManager(
         command: ByteArray,
     ) {
         enqueue {
-            val ok = g.writeCharacteristic(
+            val ok = writeCharacteristicCompat(
+                g,
                 controlPoint,
                 command,
                 BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
-            ) == BluetoothStatusCodes.SUCCESS
+            )
             if (!ok) {
                 if (requestKind == RequestKind.APP_ATTRS) {
                     currentAppIdReq?.let {
@@ -817,6 +1126,14 @@ class AncsBleManager(
 
     // ---------------- Data Source ----------------
     private fun handleDataSource(chunk: ByteArray) {
+        if (dataBuffer.size() + chunk.size > MAX_DATA_BUFFER_BYTES) {
+            log("Data Source vượt giới hạn ${MAX_DATA_BUFFER_BYTES}B -> đặt lại")
+            if (requestKind == RequestKind.APP_ATTRS) {
+                currentAppIdReq?.let { flushHeldNotifications(it, KnownIosApps.formatFallback(it)) }
+            }
+            finishRequest()
+            return
+        }
         dataBuffer.write(chunk)
         val bytes = dataBuffer.toByteArray()
         if (bytes.isEmpty()) return
@@ -829,9 +1146,7 @@ class AncsBleManager(
                         log("Gói NotifAttr lỗi: ${result.reason}")
                         finishRequest()
                     }
-                    is AncsParseResult.Complete -> {
-                        onParsedNotification(result.value)
-                    }
+                    is AncsParseResult.Complete -> onParsedNotification(result.value)
                 }
             }
 
@@ -842,9 +1157,7 @@ class AncsBleManager(
                         log("Gói AppAttr lỗi: ${result.reason}")
                         finishRequest()
                     }
-                    is AncsParseResult.Complete -> {
-                        onParsedAppAttributes(result.value)
-                    }
+                    is AncsParseResult.Complete -> onParsedAppAttributes(result.value)
                 }
             }
 
@@ -905,10 +1218,67 @@ class AncsBleManager(
         }
     }
 
+    // ---------------- Compat helpers (API 30 -> 37) ----------------
+    private fun registerReceiverCompat(receiver: BroadcastReceiver, filter: IntentFilter) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            context.registerReceiver(receiver, filter)
+        }
+    }
+
+    private fun getParcelableDevice(intent: Intent): BluetoothDevice? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+        }
+    }
+
+    private fun writeDescriptorCompat(
+        g: BluetoothGatt,
+        descriptor: BluetoothGattDescriptor,
+        value: ByteArray,
+    ): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            g.writeDescriptor(descriptor, value) == BluetoothStatusCodes.SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            descriptor.value = value
+            @Suppress("DEPRECATION")
+            g.writeDescriptor(descriptor)
+        }
+    }
+
+    private fun writeCharacteristicCompat(
+        g: BluetoothGatt,
+        characteristic: BluetoothGattCharacteristic,
+        value: ByteArray,
+        writeType: Int,
+    ): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            g.writeCharacteristic(characteristic, value, writeType) == BluetoothStatusCodes.SUCCESS
+        } else {
+            characteristic.writeType = writeType
+            @Suppress("DEPRECATION")
+            characteristic.value = value
+            @Suppress("DEPRECATION")
+            g.writeCharacteristic(characteristic)
+        }
+    }
+
+    private fun safeBondState(device: BluetoothDevice): Int =
+        runCatching { device.bondState }.getOrDefault(BluetoothDevice.BOND_NONE)
+
+    private fun safeName(device: BluetoothDevice): String? =
+        runCatching { device.name }.getOrNull()
+
     private fun emitStatus(
         status: BleConnectionStatus,
         detail: String,
-        deviceName: String? = targetDevice?.name,
+        deviceName: String? = targetDevice?.let { safeName(it) },
     ) {
         log("${status.label}: $detail")
         callbacks.onStatusChanged(status, detail, deviceName)
@@ -925,6 +1295,7 @@ class AncsBleManager(
         private const val SUBSCRIBE_WATCHDOG_MS = 4000L
         private const val NOTIF_ATTR_TIMEOUT_MS = 5000L
         private const val APP_ATTR_TIMEOUT_MS = 3000L
+        private const val MAX_DATA_BUFFER_BYTES = 4096
         private val BACKOFF_STEPS_MS = longArrayOf(3_000L, 6_000L, 12_000L, 24_000L, 48_000L, 60_000L)
     }
 }
